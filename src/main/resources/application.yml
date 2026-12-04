@@ -1,0 +1,79 @@
+spring:
+  application:
+    name: dsa-ledger
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/dsaledger}
+    username: ${DB_USER:dsaledger}
+    password: ${DB_PASSWORD:dsaledger}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      # Topic collections load in batches instead of one query per problem (N+1).
+      hibernate.default_batch_fetch_size: 100
+  flyway:
+    enabled: true
+  threads:
+    virtual:
+      enabled: true
+
+server:
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        dsaledger.rag.ask: true
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  pattern:
+    level: "%5p [%X{requestId:-}]"
+
+dsaledger:
+  jwt:
+    # 32+ bytes. The default is for local runs only; Compose and real deployments set JWT_SECRET.
+    secret: ${JWT_SECRET:local-dev-secret-change-me-0123456789abcdef}
+    ttl: PT12H
+  admin:
+    # Created at startup when both are set and the user does not exist yet.
+    username: ${ADMIN_USERNAME:}
+    password: ${ADMIN_PASSWORD:}
+  leetcode:
+    base-url: ${LEETCODE_BASE_URL:https://leetcode.com}
+    recent-limit: 20
+    sync-enabled: ${LEETCODE_SYNC_ENABLED:false}
+    sync-interval: PT6H
+  rag:
+    chunk-target-chars: 600
+    chunk-overlap-chars: 120
+    top-k: 4
+  embedding:
+    # hashing (offline, default) | openai (any OpenAI-compatible /v1/embeddings endpoint)
+    provider: ${EMBEDDING_PROVIDER:hashing}
+    dimensions: 384
+    base-url: ${EMBEDDING_BASE_URL:https://api.openai.com/v1}
+    api-key: ${EMBEDDING_API_KEY:}
+    model: ${EMBEDDING_MODEL:text-embedding-3-small}
+  llm:
+    # none (offline, extractive answers, default) | openai (any OpenAI-compatible /chat/completions) | anthropic
+    provider: ${LLM_PROVIDER:none}
+    base-url: ${LLM_BASE_URL:}
+    api-key: ${LLM_API_KEY:}
+    model: ${LLM_MODEL:}
+    max-tokens: 600
+    timeout: PT30S

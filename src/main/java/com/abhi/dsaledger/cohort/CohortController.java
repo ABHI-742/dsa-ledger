@@ -1,0 +1,118 @@
+package com.abhi.dsaledger.cohort;
+
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.List;
+
+import com.abhi.dsaledger.auth.CurrentUser;
+import com.abhi.dsaledger.leaderboard.LeaderboardService;
+import com.abhi.dsaledger.web.ApiException;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
+
+/** Study groups (a class, a batch, a group of friends) with their own leaderboard. Joining needs the code. */
+@RestController
+@RequestMapping("/api/cohorts")
+public class CohortController {
+
+    public record CreateCohort(@NotBlank @Size(max = 80) String name) {
+    }
+
+    public record JoinCohort(@NotBlank @Size(max = 12) String code) {
+    }
+
+    /** The join code is shown to members only, which is everyone who can see a cohort. */
+    public record CohortView(long id, String name, String joinCode, boolean owner, long members, Instant createdAt) {
+    }
+
+    // No 0/O or 1/I/L, so codes survive being read out loud.
+    private static final char[] ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789".toCharArray();
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private final CohortRepository cohorts;
+    private final LeaderboardService leaderboard;
+
+    public CohortController(CohortRepository cohorts, LeaderboardService leaderboard) {
+        this.cohorts = cohorts;
+        this.leaderboard = leaderboard;
+    }
+
+    @PostMapping
+    @ResponseStatus(HttpStatus.CREATED)
+    @Transactional
+    public CohortView create(@Valid @RequestBody CreateCohort body, @AuthenticationPrincipal Jwt jwt) {
+        long me = CurrentUser.id(jwt);
+        String code;
+        do {
+            code = newCode();
+        } while (cohorts.existsByJoinCode(code));
+        Cohort c = cohorts.save(new Cohort(body.name().trim(), code, me));
+        cohorts.addMember(c.getId(), me);
+        leaderboard.evictAll();
+        return view(c, me);
+    }
+
+    @GetMapping
+    @Transactional(readOnly = true)
+    public List<CohortView> mine(@AuthenticationPrincipal Jwt jwt) {
+        long me = CurrentUser.id(jwt);
+        return cohorts.findForMember(me).stream().map(c -> view(c, me)).toList();
+    }
+
+    @PostMapping("/join")
+    @Transactional
+    public CohortView join(@Valid @RequestBody JoinCohort body, @AuthenticationPrincipal Jwt jwt) {
+        long me = CurrentUser.id(jwt);
+        Cohort c = cohorts.findByJoinCode(body.code().trim().toUpperCase())
+            .orElseThrow(() -> ApiException.notFound("cohort"));
+        if (cohorts.addMember(c.getId(), me) > 0) {
+            leaderboard.evictAll();
+        }
+        return view(c, me);
+    }
+
+    @DeleteMapping("/{id}/members/me")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional
+    public void leave(@PathVariable long id, @AuthenticationPrincipal Jwt jwt) {
+        if (cohorts.removeMember(id, CurrentUser.id(jwt)) > 0) {
+            leaderboard.evictAll();
+        }
+    }
+
+    @GetMapping("/{id}/leaderboard")
+    @Transactional(readOnly = true)
+    public List<LeaderboardService.Entry> leaderboard(@PathVariable long id, @AuthenticationPrincipal Jwt jwt) {
+        // 404 rather than 403 so non-members cannot probe which cohort IDs exist.
+        if (!cohorts.isMember(id, CurrentUser.id(jwt))) {
+            throw ApiException.notFound("cohort");
+        }
+        return leaderboard.cohort(id, 200);
+    }
+
+    private CohortView view(Cohort c, long me) {
+        return new CohortView(c.getId(), c.getName(), c.getJoinCode(), c.getOwnerId() == me,
+            cohorts.memberCount(c.getId()), c.getCreatedAt());
+    }
+
+    private static String newCode() {
+        char[] code = new char[8];
+        for (int i = 0; i < code.length; i++) {
+            code[i] = ALPHABET[RANDOM.nextInt(ALPHABET.length)];
+        }
+        return new String(code);
+    }
+}

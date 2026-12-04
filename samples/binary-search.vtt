@@ -1,0 +1,36 @@
+WEBVTT
+
+NOTE Sample lecture transcript written for dsa-ledger demos and tests.
+
+00:00:00.000 --> 00:00:06.000
+Today we look at binary search, one of the most useful ideas in algorithms.
+
+00:00:06.000 --> 00:00:14.000
+Binary search works on a sorted array. We keep two pointers, low and high, around the part that can still hold the target.
+
+00:00:14.000 --> 00:00:22.000
+At each step we look at the middle element. If it is smaller than the target, the answer must be to the right, so low moves to mid plus one.
+
+00:00:22.000 --> 00:00:30.000
+If the middle element is larger, high moves to mid minus one. Each step halves the search space.
+
+00:00:30.000 --> 00:00:38.000
+That halving is why binary search runs in logarithmic time, O of log n, instead of the linear time of a scan.
+
+00:00:38.000 --> 00:00:47.000
+A classic bug is computing mid as low plus high divided by two, which can overflow. Write low plus high minus low divided by two instead.
+
+00:00:47.000 --> 00:00:56.000
+The loop condition matters too. With an inclusive high, loop while low is less than or equal to high, or you miss the last candidate.
+
+00:00:56.000 --> 00:01:06.000
+Binary search is not only for arrays. You can binary search on the answer, for example the smallest eating speed that finishes all the bananas in time.
+
+00:01:06.000 --> 00:01:15.000
+The test is monotonic: if a speed works, every faster speed works too. Any monotonic yes or no question can be binary searched.
+
+00:01:15.000 --> 00:01:24.000
+Rotated sorted arrays need one extra check. One half around mid is always sorted, so decide which half and whether the target falls inside it.
+
+00:01:24.000 --> 00:01:32.000
+To practise, start with the plain version, then first bad version, then search in a rotated sorted array.

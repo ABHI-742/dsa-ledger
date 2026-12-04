@@ -1,0 +1,35 @@
+1
+00:00:00,000 --> 00:00:07,000
+In this lecture we cover graph traversal: breadth first search and depth first search.
+
+2
+00:00:07,000 --> 00:00:15,000
+A graph is a set of nodes connected by edges. We usually store it as an adjacency list, a map from each node to its neighbours.
+
+3
+00:00:15,000 --> 00:00:24,000
+Breadth first search uses a queue. Push the start node, then repeatedly pop a node and push its unvisited neighbours.
+
+4
+00:00:24,000 --> 00:00:33,000
+Because BFS explores level by level, the first time it reaches a node is along a shortest path in an unweighted graph.
+
+5
+00:00:33,000 --> 00:00:42,000
+Depth first search uses recursion or an explicit stack. It goes as deep as possible before backtracking.
+
+6
+00:00:42,000 --> 00:00:51,000
+Always keep a visited set. Without it, a cycle in the graph makes the traversal loop forever.
+
+7
+00:00:51,000 --> 00:01:00,000
+Counting islands in a grid is a traversal problem: each land cell is a node, and every DFS or BFS from an unvisited cell marks one island.
+
+8
+00:01:00,000 --> 00:01:10,000
+For course prerequisites we need a topological sort. Kahn's algorithm repeatedly removes nodes with no incoming edges; if some remain, there is a cycle.
+
+9
+00:01:10,000 --> 00:01:18,000
+Both BFS and DFS run in O of V plus E time, visiting every node and every edge once.

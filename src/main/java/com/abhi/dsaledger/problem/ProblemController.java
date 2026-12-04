@@ -1,0 +1,85 @@
+package com.abhi.dsaledger.problem;
+
+import java.util.List;
+import java.util.Set;
+
+import com.abhi.dsaledger.auth.CurrentUser;
+import com.abhi.dsaledger.progress.SolvedProblemRepository;
+import com.abhi.dsaledger.web.ApiException;
+import jakarta.persistence.criteria.Predicate;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class ProblemController {
+
+    public record PageView<T>(List<T> items, int page, int size, long total) {
+    }
+
+    private final ProblemRepository problems;
+    private final SolvedProblemRepository solved;
+
+    public ProblemController(ProblemRepository problems, SolvedProblemRepository solved) {
+        this.problems = problems;
+        this.solved = solved;
+    }
+
+    /** Catalog with optional filters. With a token, each item also says whether the caller solved it. */
+    @GetMapping("/api/problems")
+    @Transactional(readOnly = true)
+    public PageView<ProblemView> list(@RequestParam(required = false) Problem.Difficulty difficulty,
+                                      @RequestParam(required = false) String topic,
+                                      @RequestParam(required = false) String q,
+                                      @RequestParam(defaultValue = "0") int page,
+                                      @RequestParam(defaultValue = "20") int size,
+                                      @AuthenticationPrincipal Jwt jwt) {
+        if (page < 0 || size < 1 || size > 100) {
+            throw ApiException.badRequest("page must be >= 0 and size 1..100");
+        }
+        Page<Problem> result = problems.findAll(filter(difficulty, topic, q),
+            PageRequest.of(page, size, Sort.by("id")));
+        Set<Long> mine = jwt == null ? Set.of()
+            : solved.solvedProblemIds(CurrentUser.id(jwt), result.map(Problem::getId).toList());
+        List<ProblemView> items = result.map(p -> ProblemView.of(p, jwt == null ? null : mine.contains(p.getId())))
+            .toList();
+        return new PageView<>(items, page, size, result.getTotalElements());
+    }
+
+    @GetMapping("/api/problems/{slug}")
+    @Transactional(readOnly = true)
+    public ProblemView get(@PathVariable String slug) {
+        return problems.findBySlug(slug).map(p -> ProblemView.of(p, null))
+            .orElseThrow(() -> ApiException.notFound("problem"));
+    }
+
+    @GetMapping("/api/topics")
+    public List<ProblemRepository.TopicCount> topics() {
+        return problems.topicCounts();
+    }
+
+    static Specification<Problem> filter(Problem.Difficulty difficulty, String topic, String q) {
+        return (root, query, cb) -> {
+            Predicate p = cb.conjunction();
+            if (difficulty != null) {
+                p = cb.and(p, cb.equal(root.get("difficulty"), difficulty));
+            }
+            if (topic != null && !topic.isBlank()) {
+                p = cb.and(p, cb.isMember(topic.trim().toLowerCase(), root.<Set<String>>get("topics")));
+            }
+            if (q != null && !q.isBlank()) {
+                String like = "%" + q.trim().toLowerCase().replace("%", "\\%").replace("_", "\\_") + "%";
+                p = cb.and(p, cb.like(cb.lower(root.get("title")), like, '\\'));
+            }
+            return p;
+        };
+    }
+}

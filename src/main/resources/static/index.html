@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dsa-ledger</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>dsa-ledger</h1>
+  <nav id="tabs">
+    <button data-tab="problems" class="active">Problems</button>
+    <button data-tab="insights">Insights</button>
+    <button data-tab="leaderboard">Leaderboard</button>
+    <button data-tab="cohorts">Cohorts</button>
+    <button data-tab="lectures">Lectures</button>
+    <button data-tab="account">Account</button>
+  </nav>
+  <span id="who"></span>
+</header>
+
+<main>
+  <section id="problems" class="tab active">
+    <form id="problem-filter" class="row">
+      <input name="q" placeholder="Search titles">
+      <select name="difficulty">
+        <option value="">Any difficulty</option>
+        <option>EASY</option><option>MEDIUM</option><option>HARD</option>
+      </select>
+      <select name="topic"><option value="">Any topic</option></select>
+      <button>Filter</button>
+    </form>
+    <table>
+      <thead><tr><th>Problem</th><th>Difficulty</th><th>Topics</th><th>Solved</th></tr></thead>
+      <tbody id="problem-rows"></tbody>
+    </table>
+    <div class="row"><button id="prev">Previous</button><span id="page-info"></span><button id="next">Next</button></div>
+  </section>
+
+  <section id="insights" class="tab">
+    <p class="hint">Log in to see your report.</p>
+    <div class="row"><button id="load-insights">Refresh</button>
+      <label><input type="checkbox" id="want-narrative"> Ask the LLM for a summary (if one is configured)</label></div>
+    <div id="insights-body"></div>
+  </section>
+
+  <section id="leaderboard" class="tab">
+    <table>
+      <thead><tr><th>#</th><th>User</th><th>Score</th><th>Easy</th><th>Medium</th><th>Hard</th></tr></thead>
+      <tbody id="board-rows"></tbody>
+    </table>
+  </section>
+
+  <section id="cohorts" class="tab">
+    <form id="create-cohort" class="row"><input name="name" placeholder="New cohort name" required><button>Create</button></form>
+    <form id="join-cohort" class="row"><input name="code" placeholder="Join code" required><button>Join</button></form>
+    <ul id="cohort-list"></ul>
+    <div id="cohort-board"></div>
+  </section>
+
+  <section id="lectures" class="tab">
+    <ul id="lecture-list"></ul>
+    <form id="ask" class="row">
+      <input name="question" placeholder="Ask about the lectures, e.g. why is binary search O(log n)?" required>
+      <button>Ask</button>
+    </form>
+    <div id="answer"></div>
+  </section>
+
+  <section id="account" class="tab">
+    <form id="login" class="stack">
+      <input name="username" placeholder="Username" required autocomplete="username">
+      <input name="password" type="password" placeholder="Password (8+ characters)" required autocomplete="current-password">
+      <div class="row"><button name="action" value="login">Log in</button><button name="action" value="register">Register</button></div>
+    </form>
+    <div id="profile"></div>
+    <form id="link-leetcode" class="row">
+      <input name="username" placeholder="LeetCode username">
+      <button>Link</button>
+      <button type="button" id="sync-now">Sync now</button>
+      <button type="button" id="logout">Log out</button>
+    </form>
+  </section>
+
+  <p id="status" role="status"></p>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
