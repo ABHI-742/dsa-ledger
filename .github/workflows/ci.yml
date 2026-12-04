@@ -33,4 +33,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - run: docker build -t dsa-ledger:ci .
+      # Plain progress so the full Maven output shows in the log if the build fails.
+      - run: docker build --progress=plain -t dsa-ledger:ci .
