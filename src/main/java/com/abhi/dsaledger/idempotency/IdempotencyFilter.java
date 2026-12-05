@@ -136,6 +136,7 @@ public class IdempotencyFilter extends OncePerRequestFilter {
         throws IOException {
         ProblemDetail p = ProblemDetail.forStatusAndDetail(status, detail);
         p.setInstance(URI.create(request.getRequestURI()));
+        p.setProperty("requestId", org.slf4j.MDC.get("requestId"));
         response.setStatus(status.value());
         response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
         json.writeValue(response.getOutputStream(), p);

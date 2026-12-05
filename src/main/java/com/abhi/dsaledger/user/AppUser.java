@@ -10,8 +10,12 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import org.hibernate.annotations.DynamicUpdate;
 
+// Only changed columns are written, so an entity loaded before a password change (a sync job, say) cannot write
+// the old hash or email back when it saves something unrelated.
 @Entity
+@DynamicUpdate
 @Table(name = "app_user")
 public class AppUser {
 
@@ -46,6 +50,19 @@ public class AppUser {
     @Column(name = "last_synced_at")
     private Instant lastSyncedAt;
 
+    @Column(name = "email")
+    private String email;
+
+    @Column(name = "email_verified_at")
+    private Instant emailVerifiedAt;
+
+    @Column(name = "password_change_required", nullable = false)
+    private boolean passwordChangeRequired;
+
+    /** Written only by SQL (password change), never by JPA, so a stale entity cannot lower it. */
+    @Column(name = "token_version", nullable = false, insertable = false, updatable = false)
+    private int tokenVersion;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt = Instant.now();
 
@@ -67,6 +84,25 @@ public class AppUser {
     public String getSyncError() { return syncError; }
     public Instant getLastSyncedAt() { return lastSyncedAt; }
     public Instant getCreatedAt() { return createdAt; }
+    public int getTokenVersion() { return tokenVersion; }
+    public String getEmail() { return email; }
+    public Instant getEmailVerifiedAt() { return emailVerifiedAt; }
+    public boolean isEmailVerified() { return email != null && emailVerifiedAt != null; }
+    public boolean isPasswordChangeRequired() { return passwordChangeRequired; }
+
+    /** A new address starts unverified; reset links go only to verified addresses. */
+    public void changeEmail(String email) {
+        this.email = email;
+        this.emailVerifiedAt = null;
+    }
+
+    public void markEmailVerified(Instant at) {
+        this.emailVerifiedAt = at;
+    }
+
+    public void requirePasswordChange() {
+        this.passwordChangeRequired = true;
+    }
 
     public void setLeetcodeUsername(String leetcodeUsername) {
         this.leetcodeUsername = leetcodeUsername;

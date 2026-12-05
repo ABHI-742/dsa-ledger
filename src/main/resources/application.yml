@@ -1,4 +1,15 @@
 spring:
+  mail:
+    host: ${SMTP_HOST:}
+    port: ${SMTP_PORT:587}
+    username: ${SMTP_USERNAME:}
+    password: ${SMTP_PASSWORD:}
+    properties:
+      mail.smtp.auth: ${SMTP_AUTH:true}
+      mail.smtp.starttls.enable: ${SMTP_STARTTLS:true}
+      mail.smtp.connectiontimeout: 5000
+      mail.smtp.timeout: 10000
+      mail.smtp.writetimeout: 10000
   application:
     name: dsa-ledger
   datasource:
@@ -64,10 +75,45 @@ dsaledger:
     # Short-lived access tokens; clients renew them with the rotating refresh token.
     ttl: ${JWT_TTL:PT15M}
     refresh-ttl: ${JWT_REFRESH_TTL:P14D}
+  password:
+    # bcrypt | argon2 | pbkdf2 | scrypt. Changing it (or bcrypt-strength) never breaks existing logins:
+    # old hashes still verify and are re-hashed with the new setting on each user's next successful login.
+    encoder: ${PASSWORD_ENCODER:bcrypt}
+    bcrypt-strength: ${PASSWORD_BCRYPT_STRENGTH:12}
+    min-length: 10
+    # Refused passwords, one per line, compared case-insensitively. Point it at a bigger list with
+    # file:/path/to/list.txt (for example a top-100k list from a breach corpus).
+    blocklist: ${PASSWORD_BLOCKLIST:classpath:common-passwords.txt}
+    # hibp: refuse passwords seen in data breaches (Have I Been Pwned range API: only the first 5 hex characters
+    # of the password's SHA-1 are sent). off: local rules only. Fails open if the service is unreachable.
+    breach-check: ${PASSWORD_BREACH_CHECK:hibp}
+    breach-check-url: https://api.pwnedpasswords.com
+    breach-check-timeout: PT2S
+  account:
+    reset-token-ttl: PT30M
+    verify-token-ttl: PT24H
+    reset-requests-per-hour: 3
+    # Where links in account emails point (the public URL of the web app).
+    app-base-url: ${APP_BASE_URL:http://localhost:8080}
+  mail:
+    # smtp (uses spring.mail.*) or log (development only: messages, reset links included, go to the log)
+    provider: ${MAIL_PROVIDER:log}
+    from: ${MAIL_FROM:DSA Ledger <no-reply@localhost>}
+  audit:
+    retention: ${AUDIT_RETENTION:P365D}
+  login-protection:
+    enabled: ${LOGIN_PROTECTION_ENABLED:true}
+    # 5 wrong passwords in a row are free; then 30 s, 1 min, 2 min, ... up to 15 min per further failure.
+    max-failures: 5
+    failure-window: PT15M
+    lock-base: PT30S
+    lock-max: PT15M
   admin:
     # Created at startup when both are set and the user does not exist yet.
     username: ${ADMIN_USERNAME:}
     password: ${ADMIN_PASSWORD:}
+    # The bootstrap admin must choose its own password at first login.
+    require-password-change: ${ADMIN_REQUIRE_PASSWORD_CHANGE:true}
   leetcode:
     base-url: ${LEETCODE_BASE_URL:https://leetcode.com}
     recent-limit: 20

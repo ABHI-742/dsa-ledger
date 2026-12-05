@@ -58,12 +58,12 @@ flowchart TB
         F2 --> F3["Authorization rules<br/>public / user / ADMIN"]
     end
     subgraph App["Inside the app"]
-        V["Bean Validation on every request body"]
+        V["Bean Validation on every request body<br/>password policy on sign-up"]
         O["Ownership checks:<br/>404 for cohorts and jobs you do not own"]
         SQL["Parameterised SQL and JPA only"]
     end
     subgraph Data["Data at rest"]
-        P["Passwords: BCrypt"]
+        P["Passwords: DelegatingPasswordEncoder<br/>{bcrypt} by default, swappable"]
         RT["Refresh tokens: SHA-256 hash only"]
         S["Secrets from env / k8s Secret, never in the image"]
     end
@@ -84,19 +84,116 @@ On top of the role rules, resource ownership is checked in code: a cohort's boar
 
 | Threat | Control | Where |
 |---|---|---|
-| Password guessing, account spam | 10 requests/min per IP on login, register, refresh; same 401 for unknown user and wrong password | `RateLimitFilter`, `AuthController` |
+| Password guessing, account spam | 10 requests/min per IP on login, register, refresh and password change; same 401 for unknown user and wrong password | `RateLimitFilter`, `PasswordAuthenticator` |
+| Guessing one account from many IPs | Per-account backoff: 5 failures free, then 30 s doubling to 15 min; password not checked while locked; unknown names lock the same way | `LoginThrottle` |
+| Lost password | Reset link to a verified email only; same 202 for any address; 3 requests per address per hour; single-use token, SHA-256 at rest, 30 min; resetting ends every session and mails a notice | `AccountRecoveryService`, `AccountTokens`, `AccountEmailJob` |
+| Lost or stolen device | Session list with IP and user agent; end one session, all others, or all; the session's access token is refused at once | `SessionController`, `TokenVersionValidator` |
+| Passwords known from other breaches | Checked against Have I Been Pwned with k-anonymity (5 hex characters of the SHA-1 leave the server); fails open | `BreachedPasswords` |
+| Weak or leaked bootstrap admin password | Startup fails if it breaks the policy; the admin's first token can only change the password | `AdminBootstrap`, `PasswordChangeRequiredFilter` |
+| Unnoticed account attacks, disputes | Append-only audit table of logins, failures, lockouts, password, email and session changes, token reuse, with IP, user agent and request ID | `SecurityAudit` |
+| Stolen session after a password leak | Changing the password needs the current one, revokes every refresh token and raises the token version, so all access tokens stop working at once | `PasswordChangeService`, `TokenVersionValidator` |
 | Stolen access token | Expires in 15 minutes; never stored server-side | `TokenService` |
 | Stolen refresh token | Single use; replaying a used one revokes the whole login family | `RefreshTokenService` |
-| Database leak exposing sessions | Only SHA-256 hashes of refresh tokens are stored; BCrypt for passwords | V6 migration, `SecurityConfig` |
+| Database leak exposing sessions | Only SHA-256 hashes of refresh tokens are stored; passwords are salted bcrypt (cost 12) with an `{id}` prefix | V6 and V7 migrations, `PasswordConfig` |
+| Weak or common passwords | At least 10 characters, at most 72 bytes, not on the blocklist (also after removing digits and symbols around it and undoing swaps like `@`→`a`), not containing the username, not one repeated character | `PasswordPolicy`, `@ValidPassword` |
+| Leaking internals in errors | Every failure, including 401/403 from the security chain, is problem JSON with a fixed message and a `requestId`; stack traces only in logs | `ApiExceptionHandler`, `ProblemSecurityHandlers` |
 | Token forgery | HS256 with a key of at least 32 bytes, checked at startup | `SecurityConfig.jwtKey` |
 | Cost abuse of the LLM | Questions limited to 30/min per user | `RateLimitFilter` |
 | Duplicate writes from client retries | `Idempotency-Key` replays the first response | `IdempotencyFilter` |
 | CSRF | Not applicable: no cookies, bearer tokens only, so CSRF protection is off | `SecurityConfig` |
 | XSS in the web page | All server text is inserted with `textContent`, never `innerHTML` | `static/app.js` |
+
+### Password storage
+
+Spring Security's `PasswordEncoder` interface hides the algorithm. The bean is a `DelegatingPasswordEncoder`, so each stored hash starts with the id of the algorithm that made it, for example `{bcrypt}$2a$12$...`.
+
+- `PASSWORD_ENCODER` picks the algorithm for new hashes: `bcrypt` (default), `argon2`, `pbkdf2` or `scrypt`. Changing it needs no migration: old hashes keep verifying with their own prefix.
+- On each successful login, `upgradeEncoding` checks whether the stored hash uses the current algorithm and cost. If not, the password, known for that moment, is re-hashed and saved (`dsaledger.auth.password_rehash` counts these). A failed login never changes the hash.
+- Hashes stored before V7 had no prefix. V7 adds `{bcrypt}`, and unprefixed values still verify as bcrypt.
+- Login goes through `DaoAuthenticationProvider`. For an unknown username it still runs one hash check, so response time does not reveal which usernames exist.
+- Work factors follow the OWASP Password Storage Cheat Sheet: bcrypt cost 12 (startup fails below 10), Argon2id 19 MiB / 2 iterations / 1 lane, PBKDF2-SHA256 600,000 iterations, scrypt N=2^16 r=8 p=2. Raising one later is safe: weaker stored hashes are redone at the next login.
+- A re-hash at login only replaces the hash it verified (`UPDATE ... WHERE password_hash = old`), so it can never undo a password change that happened at the same moment.
+
+### Login backoff
+
+The per-IP rate limit stops one client from guessing quickly. `LoginThrottle` stops many clients from sharing the work against one account.
+
+- Wrong passwords are counted per account name (lower-cased, then hashed, in Redis). The first 5 in a row cost nothing. Each further one locks the name for 30 s, then 1, 2, 4, 8 min, capped at 15 min. The count is forgotten after 15 minutes of quiet, and a successful login clears it.
+- While a name is locked, login returns 429 with `Retry-After` and the password is not checked, so guesses during a lock teach the attacker nothing.
+- Names that do not exist are counted the same way, so a lockout does not reveal that an account exists.
+- It is a backoff, not a permanent lock: an attacker can slow a victim's login down but cannot disable the account, and no admin unlock is needed.
+- If Redis is down, the counts are kept in memory per instance (weaker by the replica count, but still on).
+
+### Password change and ending sessions
+
+`POST /api/me/password` takes the current and the new password.
+
+1. The current password is checked through the same path as login, so wrong guesses count towards the backoff. A stolen access token alone cannot change the password.
+2. The new password must pass the policy and differ from the current one.
+3. One short transaction stores the new hash, raises `app_user.token_version`, revokes every refresh token of the user and starts one new session, which is returned.
+
+Access tokens carry the version they were issued under (the `tv` claim). `TokenVersionValidator` runs inside JWT decoding on every request and refuses a token whose version is lower than the user's current one. The current version is cached in Redis for 60 s, and the cache only ever moves up (a Lua compare-and-set), so a slow reader cannot put an old version back. Tokens issued before versions existed have no claim and count as version 0.
 | Holding another site's credentials | LeetCode is read by public username only, no session cookie | `LeetCodeGraphQlClient` |
 | Container breakout | Non-root user 10001, read-only root filesystem, all capabilities dropped, restricted Pod Security | `Dockerfile`, `deploy/k8s` |
 
 Known gaps are listed in the README's Limitations: the JWT key is symmetric (one shared secret for all replicas), the web page keeps tokens in `localStorage`, and the metrics endpoint is unauthenticated, so it must sit on a private network.
+
+
+### Sessions
+
+A session is one login on one device: a refresh-token family. Each family records the IP and user agent of its latest refresh. Access tokens carry the family as the `sid` claim.
+
+- `GET /api/me/sessions` lists active sessions and marks the current one.
+- `DELETE /api/me/sessions/{id}` ends one session. `DELETE /api/me/sessions` ends all but the current one. `?all=true` ends all of them by raising the token version, which also stops tokens issued before sessions were tracked.
+- Ending a session revokes its refresh tokens and writes a Redis key for its `sid` that lives as long as an access token. `TokenVersionValidator` reads that key and the user's token version in one `MGET` per request, so the access token stops working at once. If Redis is down, both are read from PostgreSQL.
+
+### Forgotten password and email
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant API as AccountRecoveryController
+    participant Q as Job queue
+    participant J as AccountEmailJob
+    participant M as Mail server
+    U->>API: POST /api/auth/password-reset {email}
+    API->>API: per-address limit (3/h), find verified address
+    opt verified address found
+        API->>Q: enqueue account-email {userId, PASSWORD_RESET}
+    end
+    API-->>U: 202, same body either way
+    Q->>J: run job
+    J->>J: new token (cancels older links), SHA-256 stored, 30 min
+    J->>M: email with the link (token in the URL fragment)
+    U->>API: POST /password-reset/confirm {token, newPassword}
+    API->>API: token valid, address still verified, policy passes
+    API->>API: one transaction: use token, store hash, raise token version, revoke all refresh tokens
+    API-->>U: 204, then a "password changed" notice by email
+```
+
+- Mail is never sent inside a request. The job creates the token at send time, so the job table never holds a usable token, and the response takes the same time whether or not the address has an account.
+- The token goes in the URL fragment (`#reset-password=...`), which browsers do not send to servers or in `Referer` headers.
+- An address starts unverified, and only a verified one gets reset links. Only verified addresses must be unique, so claiming someone else's address blocks nobody.
+- Changing the email needs the current password and cancels links sent to the old address.
+- `MAIL_PROVIDER=log` writes messages to the log for development. Compose uses Mailpit (UI on port 8025).
+
+### Breached passwords
+
+On sign-up, password change and reset, a password that passes the local rules is checked against Have I Been Pwned's range API. Only the first 5 hex characters of its SHA-1 are sent. The service returns every suffix with that prefix, padded so all answers are about the same size, and the match is done locally. The call has a 2 s timeout and a circuit breaker. If it fails, the password is judged by the local rules only and `dsaledger.password.breach_check{outcome="error"}` counts it.
+
+### Bootstrap admin
+
+- `ADMIN_PASSWORD` must pass the password policy, or the application refuses to start. Compose has no default for it.
+- The admin is created with `password_change_required`. Its tokens carry the `pcr` claim. `PasswordChangeRequiredFilter` lets such a token read `GET /api/me` and call `POST /api/me/password`, and refuses everything else with 403. The change issues a normal token. `ADMIN_REQUIRE_PASSWORD_CHANGE=false` turns this off for automation.
+
+### Audit log
+
+`security_event` records each account-security event: type, user ID and the username as typed, IP, user agent, request ID, and JSON details.
+
+- Events: registration, login success, failure, lockout and lock rejection, logout, ending sessions, refresh token reuse, password change, reset request, completion and rejection, email change and verification, admin creation.
+- Each row is written in its own transaction, so a failed login is recorded although its request rolls back. A failed write is logged and counted but never fails the request.
+- A database trigger refuses `UPDATE`. A scheduled job deletes rows older than `AUDIT_RETENTION` (365 days by default).
+- Users read their own events at `GET /api/me/security-events`. Admins query all of them at `GET /api/admin/security-events`.
 
 ---
 
@@ -121,13 +218,16 @@ sequenceDiagram
     else allowed
         RL->>A: forward
         A->>DB: find user (case-insensitive)
-        A->>A: BCrypt compare
+        A->>A: PasswordEncoder.matches (dummy check for unknown users, same timing)
         alt wrong user or password
             A-->>C: 401 "invalid username or password"
         else ok
             A->>T: issue JWT (sub=userId, role, exp=15 min)
             A->>RT: new family, random 256-bit token
             RT->>DB: INSERT hash(token), family, expires in 14 days
+            opt hash uses an old algorithm or cost
+                A->>DB: store re-hashed password
+            end
             A-->>C: {token, refreshToken, expiresIn: 900}
         end
     end
@@ -253,7 +353,7 @@ flowchart LR
 - **Derived data follows commits.** `ScoreService.recompute` must run inside the caller's transaction (`propagation = MANDATORY`), so a solve and its score change commit together. The Redis update is registered as an after-commit callback, so Redis never shows a write that was rolled back.
 - **Work goes through the queue when it is slow or can fail.** A controller enqueues a job in the same transaction as its data and returns 202. The job worker runs it with retries.
 - **External systems sit behind interfaces** (`LeetCodeClient`, `EmbeddingClient`, `LlmClient`), so tests replace them and the provider is chosen by configuration.
-- **Errors have one exit.** Code throws `ApiException` with a status; `ApiExceptionHandler` turns it into problem JSON with the request ID, so clients and logs can be matched.
+- **Errors have one exit.** Code throws `ApiException` with a status; `ApiExceptionHandler` (a `ResponseEntityExceptionHandler`) turns it, Spring MVC's own errors, validation failures and anything unexpected into RFC 9457 problem JSON with the request ID, so clients and logs can be matched. 401 and 403 raised before a controller is reached are written in the same format by `ProblemSecurityHandlers`.
 
 ---
 

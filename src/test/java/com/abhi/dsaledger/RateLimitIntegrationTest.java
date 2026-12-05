@@ -32,7 +32,7 @@ class RateLimitIntegrationTest extends IntegrationTestBase {
     @Test
     void loginIsLimitedPerClientIpWithRetryAfter() throws Exception {
         String ip = "203.0.113." + (int) (Math.random() * 200 + 1);
-        Map<String, String> creds = Map.of("username", "nobody-" + UUID.randomUUID(), "password", "wrong-password");
+        Map<String, String> creds = Map.of("username", "nobody-" + UUID.randomUUID().toString().substring(0, 8), "password", "wrong-password");
         for (int i = 0; i < 3; i++) {
             mvc.perform(jsonBody(post("/api/auth/login"), creds).with(r -> { r.setRemoteAddr(ip); return r; }))
                 .andExpect(status().isUnauthorized());

@@ -18,7 +18,7 @@ class AuthHardeningIntegrationTest extends IntegrationTestBase {
 
     private JsonNode register(String prefix) throws Exception {
         String name = prefix + "-" + UUID.randomUUID().toString().substring(0, 8);
-        return body(mvc.perform(jsonBody(post("/api/auth/register"), Map.of("username", name, "password", "password123")))
+        return body(mvc.perform(jsonBody(post("/api/auth/register"), Map.of("username", name, "password", "quiet-river-stone-42")))
             .andExpect(status().isCreated()));
     }
 
@@ -56,7 +56,7 @@ class AuthHardeningIntegrationTest extends IntegrationTestBase {
         JsonNode reg = register("logout");
         String laptop = reg.get("refreshToken").asText();
         String phone = body(mvc.perform(jsonBody(post("/api/auth/login"),
-            Map.of("username", reg.get("username").asText(), "password", "password123")))
+            Map.of("username", reg.get("username").asText(), "password", "quiet-river-stone-42")))
             .andExpect(status().isOk())).get("refreshToken").asText();
 
         mvc.perform(jsonBody(post("/api/auth/logout"), Map.of("refreshToken", laptop))).andExpect(status().isNoContent());

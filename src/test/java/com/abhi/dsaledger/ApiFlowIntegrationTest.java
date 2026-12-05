@@ -29,7 +29,7 @@ class ApiFlowIntegrationTest extends IntegrationTestBase {
             .andExpect(jsonPath("$.role").value("USER"))
             .andExpect(jsonPath("$.solved").value(0));
 
-        mvc.perform(jsonBody(post("/api/auth/register"), Map.of("username", name, "password", "password123")))
+        mvc.perform(jsonBody(post("/api/auth/register"), Map.of("username", name, "password", "quiet-river-stone-42")))
             .andExpect(status().isConflict());
         mvc.perform(jsonBody(post("/api/auth/login"), Map.of("username", name, "password", "wrong-password")))
             .andExpect(status().isUnauthorized())

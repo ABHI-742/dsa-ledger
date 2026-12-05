@@ -34,7 +34,8 @@ import org.springframework.web.bind.annotation.RestController;
 public class ProgressController {
 
     public record Profile(String username, String role, String leetcodeUsername, String syncStatus,
-                          String syncError, Instant lastSyncedAt, int solved) {
+                          String syncError, Instant lastSyncedAt, int solved, String email, boolean emailVerified,
+                          boolean passwordChangeRequired) {
     }
 
     public record SolvedView(String slug, String title, Problem.Difficulty difficulty, Instant solvedAt,
@@ -64,7 +65,8 @@ public class ProgressController {
     public Profile me(@AuthenticationPrincipal Jwt jwt) {
         AppUser u = user(jwt);
         return new Profile(u.getUsername(), u.getRole().name(), u.getLeetcodeUsername(), u.getSyncStatus().name(),
-            u.getSyncError(), u.getLastSyncedAt(), solved.countForUser(u.getId()));
+            u.getSyncError(), u.getLastSyncedAt(), solved.countForUser(u.getId()), u.getEmail(), u.isEmailVerified(),
+            u.isPasswordChangeRequired());
     }
 
     @GetMapping("/solved")

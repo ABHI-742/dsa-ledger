@@ -6,12 +6,45 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties("dsaledger")
 public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag rag, Embedding embedding, Llm llm,
-                                  Jobs jobs, RateLimit rateLimit) {
+                                  Jobs jobs, RateLimit rateLimit, Password password,
+                                  LoginProtection loginProtection, Account account, Mail mail, Audit audit) {
 
     public record Jwt(String secret, Duration ttl, Duration refreshTtl) {
     }
 
-    public record Admin(String username, String password) {
+    /**
+     * {@code encoder} hashes new and upgraded passwords: bcrypt, argon2, pbkdf2 or scrypt. Hashes made with any
+     * of them keep verifying after a switch, and are re-hashed with the new one at the user's next login.
+     */
+    public record Password(String encoder, int bcryptStrength, int minLength, String blocklist, String breachCheck,
+                           String breachCheckUrl, Duration breachCheckTimeout) {
+    }
+
+    /**
+     * Per-account backoff: {@code maxFailures} wrong passwords in a row are free, then each one locks the name for
+     * {@code lockBase}, doubling up to {@code lockMax}. The count is forgotten after {@code failureWindow} of quiet.
+     */
+    public record LoginProtection(boolean enabled, int maxFailures, Duration failureWindow, Duration lockBase,
+                                  Duration lockMax) {
+    }
+
+    /** {@code requirePasswordChange}: the bootstrap admin must set its own password before doing anything else. */
+    public record Admin(String username, String password, boolean requirePasswordChange) {
+    }
+
+    /**
+     * Email-based account recovery. Links in emails point at {@code appBaseUrl}. Reset requests per address are
+     * limited to {@code resetRequestsPerHour}; beyond that they are silently dropped (same 202 answer).
+     */
+    public record Account(Duration resetTokenTtl, Duration verifyTokenTtl, int resetRequestsPerHour,
+                          String appBaseUrl) {
+    }
+
+    /** {@code provider}: smtp (spring.mail.* settings) or log (writes messages to the log; development only). */
+    public record Mail(String provider, String from) {
+    }
+
+    public record Audit(Duration retention) {
     }
 
     public record LeetCode(String baseUrl, int recentLimit, boolean syncEnabled, Duration syncInterval) {

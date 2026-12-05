@@ -13,3 +13,11 @@ data:
   LLM_PROVIDER: none
   TRACING_SAMPLE_PROBABILITY: "0.1"
   MANAGEMENT_OTLP_TRACING_ENDPOINT: http://otel-collector.observability:4318/v1/traces
+  # Account emails (password reset, verification). SMTP_USERNAME / SMTP_PASSWORD come from the Secret.
+  MAIL_PROVIDER: smtp
+  SMTP_HOST: smtp.example.internal
+  SMTP_PORT: "587"
+  MAIL_FROM: "DSA Ledger <no-reply@example.com>"
+  APP_BASE_URL: https://dsa-ledger.example.com
+  # Needs egress to api.pwnedpasswords.com:443; fails open (local rules only) if blocked.
+  PASSWORD_BREACH_CHECK: hibp

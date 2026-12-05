@@ -190,8 +190,13 @@ $('#login').addEventListener('submit', async (e) => {
   const f = new FormData(e.target);
   const action = e.submitter?.value === 'register' ? 'register' : 'login';
   try {
-    const r = await api('/api/auth/' + action, { method: 'POST', body: { username: f.get('username'), password: f.get('password') } });
-    setUser(r.token, r.username, r.refreshToken); e.target.reset(); say(action === 'register' ? 'Account created' : 'Logged in'); loadProfile();
+    const body = { username: f.get('username'), password: f.get('password') };
+    if (action === 'register' && f.get('email')) body.email = f.get('email');
+    const r = await api('/api/auth/' + action, { method: 'POST', body });
+    setUser(r.token, r.username, r.refreshToken); e.target.reset();
+    say(r.passwordChangeRequired ? 'Choose a new password before doing anything else'
+      : action === 'register' ? (body.email ? 'Account created; check your email to confirm the address' : 'Account created') : 'Logged in');
+    loadProfile();
   } catch (err) { say(err.message); }
 });
 async function loadProfile() {
@@ -200,9 +205,71 @@ async function loadProfile() {
   try {
     const p = await api('/api/me');
     box.append(el('div', { class: 'card' }, `${p.username} (${p.role}), ${p.solved} solved. LeetCode: ${p.leetcodeUsername || 'not linked'}, sync ${p.syncStatus}`,
-      p.lastSyncedAt ? `, last at ${new Date(p.lastSyncedAt).toLocaleString()}` : '', p.syncError ? ` - ${p.syncError}` : ''));
+      p.lastSyncedAt ? `, last at ${new Date(p.lastSyncedAt).toLocaleString()}` : '', p.syncError ? ` - ${p.syncError}` : '',
+      `. Email: ${p.email ? p.email + (p.emailVerified ? ' (verified)' : ' (not verified yet)') : 'none'}`));
+    if (p.passwordChangeRequired) box.append(el('div', { class: 'card' }, 'Your password must be changed before you can continue.'));
+    $('#security').hidden = false;
+    if (!p.passwordChangeRequired) loadSecurity();
   } catch (e) { say(e.message); }
 }
+async function loadSecurity() {
+  const sessions = await api('/api/me/sessions');
+  $('#session-list').replaceChildren(...sessions.map((s) => el('li', {},
+    `${s.userAgent || 'unknown client'} from ${s.ip || '?'}, since ${new Date(s.startedAt).toLocaleString()}, last used ${new Date(s.lastUsedAt).toLocaleString()} `,
+    s.current ? el('strong', {}, '(this device)') : el('button', { type: 'button', onclick: async () => {
+      try { await api('/api/me/sessions/' + s.id, { method: 'DELETE' }); loadSecurity(); say('Session ended'); } catch (e) { say(e.message); }
+    } }, 'End'))));
+  const events = await api('/api/me/security-events?limit=15');
+  $('#activity-list').replaceChildren(...events.map((ev) => el('li', {},
+    `${new Date(ev.occurredAt).toLocaleString()} ${ev.type.toLowerCase().replaceAll('_', ' ')} from ${ev.ip || '?'}`)));
+}
+$('#change-password').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try {
+    const r = await api('/api/me/password', { method: 'POST', body: { currentPassword: f.get('currentPassword'), newPassword: f.get('newPassword') } });
+    setUser(r.token, r.username, r.refreshToken); e.target.reset(); say('Password changed; every other session was logged out'); loadProfile();
+  } catch (err) { say(err.message); }
+});
+$('#change-email').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try { await api('/api/me/email', { method: 'PUT', body: { email: f.get('email'), currentPassword: f.get('currentPassword') } }); e.target.reset(); say('Check that inbox for a confirmation link'); loadProfile(); }
+  catch (err) { say(err.message); }
+});
+$('#end-others').addEventListener('click', async () => {
+  try { const r = await api('/api/me/sessions', { method: 'DELETE' }); say(`Logged out ${r.endedSessions} other session(s)`); loadSecurity(); } catch (e) { say(e.message); }
+});
+$('#end-all').addEventListener('click', async () => {
+  try { await api('/api/me/sessions?all=true', { method: 'DELETE' }); } catch (e) { /* this session ends too */ }
+  setUser(null, null); loadProfile(); $('#security').hidden = true; say('Logged out everywhere');
+});
+$('#forgot').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try { const r = await api('/api/auth/password-reset', { method: 'POST', body: { email: new FormData(e.target).get('email') } }); e.target.reset(); say(r.message); }
+  catch (err) { say(err.message); }
+});
+// Links in account emails carry their token in the URL fragment, which browsers never send to servers.
+let resetToken = null;
+async function handleEmailLink() {
+  const m = location.hash.match(/^#(reset-password|verify-email)=([A-Za-z0-9_-]+)$/);
+  if (!m) return;
+  history.replaceState(null, '', location.pathname);
+  document.querySelector('#tabs button[data-tab="account"]')?.click();
+  if (m[1] === 'verify-email') {
+    try { await api('/api/auth/email/verify', { method: 'POST', body: { token: m[2] } }); say('Email confirmed'); loadProfile(); }
+    catch (e) { say(e.message); }
+  } else {
+    resetToken = m[2]; $('#reset').hidden = false; say('Choose a new password');
+  }
+}
+$('#reset').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/auth/password-reset/confirm', { method: 'POST', body: { token: resetToken, newPassword: new FormData(e.target).get('newPassword') } });
+    e.target.reset(); e.target.hidden = true; resetToken = null; say('Password set. Log in with it.');
+  } catch (err) { say(err.message); }
+});
 $('#link-leetcode').addEventListener('submit', async (e) => {
   e.preventDefault();
   try { await api('/api/me/leetcode', { method: 'PUT', body: { username: new FormData(e.target).get('username') } }); loadProfile(); say('Linked'); }
@@ -223,8 +290,9 @@ $('#sync-now').addEventListener('click', async () => {
     loadProfile();
   } catch (e) { say(e.message); }
 });
-$('#logout').addEventListener('click', () => { logout(); loadProfile(); say('Logged out'); });
+$('#logout').addEventListener('click', () => { logout(); loadProfile(); $('#security').hidden = true; say('Logged out'); });
 
 setUser(state.token, state.user, state.refresh);
 loadTopics().catch((e) => say(e.message));
 loadProblems();
+handleEmailLink();

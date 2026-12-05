@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # End-to-end smoke run against a running stack (docker compose up -d --build).
-# Needs curl and python3. Uses the Compose default admin unless ADMIN_USERNAME / ADMIN_PASSWORD are set.
+# Needs curl and python3. ADMIN_PASSWORD must match the stack's (.env). If the admin still has to change the
+# bootstrap password, this script changes it to ADMIN_NEW_PASSWORD (default: ADMIN_PASSWORD + "-rotated") and
+# uses that from then on, so the script can be re-run against the same stack.
 set -euo pipefail
 
 BASE=${BASE:-http://localhost:8080}
 ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
-ADMIN_PASSWORD=${ADMIN_PASSWORD:-change-me-admin}
+ADMIN_PASSWORD=${ADMIN_PASSWORD:?set ADMIN_PASSWORD to the admin password of the stack}
+ADMIN_NEW_PASSWORD=${ADMIN_NEW_PASSWORD:-$ADMIN_PASSWORD-rotated}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 PY=$(command -v python3 || command -v python)
 
@@ -27,9 +30,16 @@ curl -fsS "$BASE/actuator/health/readiness"; echo
 
 step "Register two users, log in the admin"
 SUFFIX=$RANDOM
-U1=$(req POST /api/auth/register "" "{\"username\":\"maya$SUFFIX\",\"password\":\"password123\"}" | json 'd["token"]')
-U2=$(req POST /api/auth/register "" "{\"username\":\"liam$SUFFIX\",\"password\":\"password123\"}" | json 'd["token"]')
-ADMIN=$(req POST /api/auth/login "" "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$ADMIN_PASSWORD\"}" | json 'd["token"]')
+U1=$(req POST /api/auth/register "" "{\"username\":\"maya$SUFFIX\",\"password\":\"quiet-river-stone-42\"}" | json 'd["token"]')
+U2=$(req POST /api/auth/register "" "{\"username\":\"liam$SUFFIX\",\"password\":\"quiet-river-stone-42\"}" | json 'd["token"]')
+admin_login() { req POST /api/auth/login "" "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$1\"}"; }
+LOGIN=$(admin_login "$ADMIN_PASSWORD")
+if ! echo "$LOGIN" | json '"token" in d' | grep -q True; then LOGIN=$(admin_login "$ADMIN_NEW_PASSWORD"); fi
+if echo "$LOGIN" | json 'd.get("passwordChangeRequired")' | grep -q True; then
+  echo "admin must change the bootstrap password: changing it to ADMIN_NEW_PASSWORD"
+  LOGIN=$(req POST /api/me/password "$(echo "$LOGIN" | json 'd["token"]')" "{\"currentPassword\":\"$ADMIN_PASSWORD\",\"newPassword\":\"$ADMIN_NEW_PASSWORD\"}")
+fi
+ADMIN=$(echo "$LOGIN" | json 'd["token"]')
 echo "users maya$SUFFIX and liam$SUFFIX registered; admin token ${#ADMIN} chars"
 
 step "Catalog"
@@ -85,7 +95,7 @@ step "My rank (Redis sorted set)"
 req GET /api/leaderboard/me "$U1" | json '"source=%s rank=%s score=%s" % (d["source"], d["rank"], d["score"])'
 
 step "Refresh token rotation and reuse detection"
-R1=$(req POST /api/auth/login "" "{\"username\":\"maya$SUFFIX\",\"password\":\"password123\"}" | json 'd["refreshToken"]')
+R1=$(req POST /api/auth/login "" "{\"username\":\"maya$SUFFIX\",\"password\":\"quiet-river-stone-42\"}" | json 'd["refreshToken"]')
 R2=$(req POST /api/auth/refresh "" "{\"refreshToken\":\"$R1\"}" | json 'd["refreshToken"]')
 echo "first refresh rotated the token: $([ -n "$R2" ] && [ "$R2" != "$R1" ] && echo yes || echo NO)"
 curl -sS -o /dev/null -w "replay of the used token -> %{http_code}\n" -X POST "$BASE/api/auth/refresh" \
@@ -100,6 +110,13 @@ for i in 1 2; do
     -H "Idempotency-Key: $KEY" -d '{"name":"Weekend batch"}' \
     | "$PY" -c "import json,sys; h,b=sys.stdin.read().replace(chr(13),'').split(chr(10)*2,1); print(h.splitlines()[0], '| replayed:', 'idempotent-replayed: true' in h.lower(), '| cohort id', json.loads(b)['id'])"
 done
+
+step "Sessions and security events (maya)"
+req GET /api/me/sessions "$U1" | json '"%d active session(s)" % len(d)'
+req GET "/api/me/security-events?limit=5" "$U1" | json '[e["type"] for e in d]'
+
+step "Password reset request (same answer for any address)"
+req POST /api/auth/password-reset "" '{"email":"nobody@example.test"}' | json 'd["message"]'
 
 step "Job queue stats (admin)"
 req GET /api/admin/jobs/stats "$ADMIN"; echo

@@ -1,5 +1,8 @@
 package com.abhi.dsaledger.config;
 
+import com.abhi.dsaledger.auth.PasswordChangeRequiredFilter;
+import com.abhi.dsaledger.auth.SessionVersions;
+import com.abhi.dsaledger.auth.TokenVersionValidator;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
@@ -8,6 +11,7 @@ import javax.crypto.spec.SecretKeySpec;
 
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 import com.abhi.dsaledger.ratelimit.RateLimitFilter;
+import com.abhi.dsaledger.web.ProblemSecurityHandlers;
 import com.abhi.dsaledger.ratelimit.RateLimiter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.context.annotation.Bean;
@@ -16,10 +20,10 @@ import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
-import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.JwtValidators;
 import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
@@ -32,11 +36,13 @@ public class SecurityConfig {
 
     @Bean
     SecurityFilterChain securityFilterChain(HttpSecurity http, RateLimiter limiter, ObjectMapper json,
-                                            DsaLedgerProperties props) throws Exception {
+                                            DsaLedgerProperties props, ProblemSecurityHandlers problems)
+        throws Exception {
         if (props.rateLimit().enabled()) {
             http.addFilterAfter(new RateLimitFilter(limiter, json, props.rateLimit()),
                 BearerTokenAuthenticationFilter.class);
         }
+        http.addFilterAfter(new PasswordChangeRequiredFilter(problems), BearerTokenAuthenticationFilter.class);
         http
             // Bearer tokens only, no cookies, so there is no CSRF surface to protect.
             .csrf(csrf -> csrf.disable())
@@ -50,7 +56,12 @@ public class SecurityConfig {
                     "/api/lectures").permitAll()
                 .requestMatchers("/api/admin/**").hasRole("ADMIN")
                 .anyRequest().authenticated())
-            .oauth2ResourceServer(o -> o.jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter())));
+            .exceptionHandling(e -> e.authenticationEntryPoint(problems.entryPoint())
+                .accessDeniedHandler(problems.accessDeniedHandler()))
+            .oauth2ResourceServer(o -> o
+                .jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter()))
+                .authenticationEntryPoint(problems.entryPoint())
+                .accessDeniedHandler(problems.accessDeniedHandler()));
         return http.build();
     }
 
@@ -79,12 +90,11 @@ public class SecurityConfig {
     }
 
     @Bean
-    JwtDecoder jwtDecoder(SecretKey jwtKey) {
-        return NimbusJwtDecoder.withSecretKey(jwtKey).macAlgorithm(MacAlgorithm.HS256).build();
-    }
-
-    @Bean
-    PasswordEncoder passwordEncoder() {
-        return new BCryptPasswordEncoder();
+    JwtDecoder jwtDecoder(SecretKey jwtKey, SessionVersions versions) {
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withSecretKey(jwtKey).macAlgorithm(MacAlgorithm.HS256).build();
+        // Signature and expiry, then: refuse tokens issued before the user's last password change.
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(JwtValidators.createDefault(),
+            new TokenVersionValidator(versions)));
+        return decoder;
     }
 }

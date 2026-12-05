@@ -30,6 +30,12 @@ services:
     ports:
       - "16686:16686" # UI: http://localhost:16686
 
+  # Catches every email the app sends (reset and verification links): http://localhost:8025
+  mailpit:
+    image: axllent/mailpit:v1.21
+    ports:
+      - "8025:8025"
+
   app:
     build: .
     depends_on:
@@ -47,7 +53,18 @@ services:
       # Local-only defaults. Override them in a .env file next to this one.
       JWT_SECRET: ${JWT_SECRET:-compose-local-secret-change-me-0123456789}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me-admin}
+      # No default: a password everyone can read in this file would be the admin's. Put it in .env (10+ characters,
+      # not a common password). The admin is asked to choose a new one at first login.
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in a .env file next to docker-compose.yml}
+      ADMIN_REQUIRE_PASSWORD_CHANGE: ${ADMIN_REQUIRE_PASSWORD_CHANGE:-true}
+      # Account emails go to Mailpit locally (UI on :8025); links point at the app on :8080.
+      MAIL_PROVIDER: smtp
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      SMTP_AUTH: "false"
+      SMTP_STARTTLS: "false"
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8080}
+      PASSWORD_BREACH_CHECK: ${PASSWORD_BREACH_CHECK:-hibp}
       LEETCODE_SYNC_ENABLED: ${LEETCODE_SYNC_ENABLED:-false}
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
       # Every request traced locally; production would sample (TRACING_SAMPLE_PROBABILITY, default 0.1).

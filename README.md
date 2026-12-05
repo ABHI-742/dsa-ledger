@@ -81,7 +81,7 @@ MiniLM clearly beats the lexical embedder, most of all on paraphrased questions 
 
 ## Tests
 
-`./mvnw verify` runs 89 tests in 21 classes, in 42 s on the machine below, including starting the PostgreSQL and Redis containers.
+`./mvnw verify` runs 137 tests in 31 classes, in 48 s on the machine below, including starting the PostgreSQL and Redis containers.
 
 - **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); Reciprocal Rank Fusion; the hashing embedder; insights rules; extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the circuit breaker (opens on outages, not on unknown users, fails fast when open). LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses; no real external API is called.
 - **Integration (Testcontainers: `pgvector/pgvector:pg16`, `redis:7-alpine`),** with the real Flyway migrations and seed:
@@ -127,12 +127,13 @@ docker run --rm -i --network dsa-ledger_default -e BASE=http://app:8080 grafana/
 Needs Docker. With Java 21 you can also run the app outside a container.
 
 ```bash
-docker compose up -d --build        # PostgreSQL + pgvector, Redis, Jaeger and the app on :8080
-bash scripts/e2e.sh                 # optional: load demo data and exercise every feature
+echo "ADMIN_PASSWORD=pick-a-long-passphrase-here" > .env   # required: there is no default admin password
+docker compose up -d --build        # PostgreSQL + pgvector, Redis, Jaeger, Mailpit and the app on :8080
+ADMIN_PASSWORD=pick-a-long-passphrase-here bash scripts/e2e.sh   # optional: demo data, exercises every feature
 ```
 
-- Web page: http://localhost:8080. API docs: http://localhost:8080/swagger-ui.html. Traces: http://localhost:16686.
-- Compose creates an admin from `ADMIN_USERNAME` / `ADMIN_PASSWORD` (local defaults are in `docker-compose.yml`; put real values in a `.env` file).
+- Web page: http://localhost:8080. API docs: http://localhost:8080/swagger-ui.html. Traces: http://localhost:16686. Emails the app sends (verification and reset links): http://localhost:8025.
+- Compose creates an admin from `ADMIN_USERNAME` (default `admin`) and `ADMIN_PASSWORD`. The password must pass the password policy or the app will not start, and the admin has to choose a new one at first login. The e2e script does that change for you (to `ADMIN_PASSWORD` + `-rotated`, or `ADMIN_NEW_PASSWORD`).
 - The image build downloads the MiniLM model (90 MB) and checks its SHA-256. To run outside Docker: `bash scripts/fetch-model.sh`, `docker compose up -d postgres redis`, then `./mvnw spring-boot:run`.
 
 ### Kubernetes
@@ -169,6 +170,15 @@ All optional environment variables:
 | `LEETCODE_SYNC_ENABLED` | `false` (default), `true` | Queues a sync for every linked user every 6 h |
 | `JOBS_ENABLED`, `JOBS_CONCURRENCY` | `true`, `4` | Job worker on or off (for an API-only replica), and jobs per replica |
 | `JWT_TTL`, `JWT_REFRESH_TTL` | `PT15M`, `P14D` | Token lifetimes |
+| `PASSWORD_ENCODER`, `PASSWORD_BCRYPT_STRENGTH` | `bcrypt`, `12` | Algorithm for new password hashes (`bcrypt`, `argon2`, `pbkdf2`, `scrypt`) and bcrypt cost; old hashes are upgraded at the next login |
+| `PASSWORD_BLOCKLIST` | `classpath:common-passwords.txt` | Refused passwords, one per line; point it at a larger list with `file:/path` |
+| `LOGIN_PROTECTION_ENABLED` | `true` | Per-account backoff: 5 wrong passwords in a row are free, then 30 s doubling to 15 min |
+| `PASSWORD_BREACH_CHECK` | `hibp`, `off` | Refuse passwords found in data breaches (Have I Been Pwned; only 5 hex characters of the SHA-1 are sent; fails open) |
+| `ADMIN_REQUIRE_PASSWORD_CHANGE` | `true` | The bootstrap admin must set its own password at first login |
+| `MAIL_PROVIDER`, `MAIL_FROM` | `log` (default), `smtp` | `log` writes emails, reset links included, to the log: development only |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_AUTH`, `SMTP_STARTTLS` | unset, `587`, ..., `true`, `true` | SMTP server for `MAIL_PROVIDER=smtp` |
+| `APP_BASE_URL` | `http://localhost:8080` | Public URL that links in emails point to |
+| `AUDIT_RETENTION` | `P365D` | How long security events are kept |
 | `RATE_LIMIT_ENABLED` | `true` | Login/register/refresh 10/min per IP, questions 30/min per user |
 | `MANAGEMENT_OTLP_TRACING_ENDPOINT`, `TRACING_SAMPLE_PROBABILITY` | unset, `0.1` | Trace export over OTLP/HTTP |
 
@@ -178,10 +188,17 @@ For example: `LLM_PROVIDER=anthropic LLM_MODEL=claude-haiku-5-5 LLM_API_KEY=... 
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| `POST /api/auth/register`, `/login`, `/refresh`, `/logout` | anyone | Tokens |
+| `POST /api/auth/register`, `/login`, `/refresh`, `/logout` | anyone | Tokens (register takes an optional email) |
+| `POST /api/auth/password-reset`, `/password-reset/confirm` | anyone | Forgotten password: mail a reset link (always 202), then set the new password with its token |
+| `POST /api/auth/email/verify` | anyone with the link | Confirm an email address |
 | `GET /api/problems`, `/api/problems/{slug}`, `/api/topics` | anyone (solved flags with a token) | Catalog |
 | `GET /api/leaderboard`, `/api/leaderboard/me` | anyone / user | Global ranking, my rank |
 | `GET /api/me`, `/api/me/solved`, `/api/me/insights` | user | Profile, solves, report |
+| `POST /api/me/password` | user | Change password (needs the current one); ends every session and returns a new one |
+| `PUT /api/me/email` | user | Set a new email (needs the current password); a confirmation link is mailed to it |
+| `GET /api/me/sessions`, `DELETE /api/me/sessions/{id}`, `DELETE /api/me/sessions[?all=true]` | user | List sessions; end one; end all others, or all including this one |
+| `GET /api/me/security-events` | user | My account activity (logins, password and session changes) |
+| `GET /api/admin/security-events?userId=&type=` | admin | Security audit log |
 | `POST/DELETE /api/me/solved/{slug}` | user | Mark or unmark |
 | `PUT /api/me/leetcode`, `POST /api/me/sync` | user | Link LeetCode, queue a sync (202) |
 | `GET /api/jobs/{id}` | owner or admin | Job status and result |
@@ -204,7 +221,8 @@ Java 21 (virtual threads), Spring Boot 3.4 (Web, Data JPA, JDBC, Security with t
 - **Lectures added before transcripts were stored** (the first release) cannot be re-indexed with a new model. Until they are uploaded again they are found through full-text search only, since vector search compares only chunks embedded with the current model.
 - **Security gaps:**
   - The JWT key is a shared symmetric secret; asymmetric keys (RS256/EdDSA with a JWKS endpoint) would let other services verify tokens without being able to mint them.
-  - There is no password reset and no multi-factor login.
+  - There is no multi-factor login. Password reset depends on email, so an attacker who controls the user's mailbox can reset the password; the user gets a notice at that address, and the audit log records it.
+  - The breached-password check needs outbound HTTPS to api.pwnedpasswords.com. Without it, sign-ups fall back to the local rules and a metric counts the misses.
   - The web page keeps tokens in `localStorage`, which an XSS bug could read; an httpOnly cookie would need CSRF protection in return.
   - Prometheus and health endpoints are unauthenticated and belong behind a private network.
 - **Rate limits fall back to per-replica memory when Redis is down,** so during an outage the effective limit is the configured limit times the replica count.

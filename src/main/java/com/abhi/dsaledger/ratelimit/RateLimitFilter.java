@@ -28,6 +28,11 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     private final RateLimiter limiter;
     private final ObjectMapper json;
+    /** Endpoints that check a password or a secret token: limited per client IP. */
+    static final java.util.Set<String> AUTH_PATHS = java.util.Set.of("/api/auth/login", "/api/auth/register",
+        "/api/auth/refresh", "/api/auth/password-reset", "/api/auth/password-reset/confirm",
+        "/api/auth/email/verify", "/api/me/password", "/api/me/email");
+
     private final RateLimiter.Limit auth;
     private final RateLimiter.Limit ask;
 
@@ -43,9 +48,9 @@ public class RateLimitFilter extends OncePerRequestFilter {
         throws ServletException, IOException {
         RateLimiter.Limit rule = null;
         String client = null;
-        if ("POST".equals(request.getMethod())) {
+        if ("POST".equals(request.getMethod()) || "PUT".equals(request.getMethod())) {
             String path = request.getRequestURI();
-            if (path.equals("/api/auth/login") || path.equals("/api/auth/register") || path.equals("/api/auth/refresh")) {
+            if (AUTH_PATHS.contains(path)) {
                 rule = auth;
                 client = "ip:" + request.getRemoteAddr();
             } else if (path.equals("/api/lectures/ask")) {
@@ -63,6 +68,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
                     "rate limit '" + rule.name() + "' exceeded; retry in " + seconds + " s");
                 problem.setTitle("Too Many Requests");
                 problem.setInstance(URI.create(request.getRequestURI()));
+                problem.setProperty("requestId", org.slf4j.MDC.get("requestId"));
                 response.setStatus(429);
                 response.setHeader("Retry-After", String.valueOf(seconds));
                 response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);

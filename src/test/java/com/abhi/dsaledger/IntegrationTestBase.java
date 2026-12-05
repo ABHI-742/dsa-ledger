@@ -15,6 +15,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
+import com.abhi.dsaledger.mail.Mailer;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -33,7 +38,14 @@ import org.testcontainers.utility.DockerImageName;
 // which would outrank RateLimitIntegrationTest's own @TestPropertySource).
 @SpringBootTest(properties = {
     "dsaledger.rate-limit.auth-per-minute=100000", "dsaledger.rate-limit.auth-burst=100000",
-    "dsaledger.rate-limit.ask-per-minute=100000", "dsaledger.rate-limit.ask-burst=100000"})
+    "dsaledger.rate-limit.ask-per-minute=100000", "dsaledger.rate-limit.ask-burst=100000",
+    // bcrypt's minimum cost keeps the hundreds of test sign-ups fast; production uses 12
+    "dsaledger.password.bcrypt-strength=4", "dsaledger.password.allow-low-cost=true",
+    // Never call Have I Been Pwned from tests; BreachedPasswordsTest covers the client against a mock server.
+    "dsaledger.password.breach-check=off",
+    // The suite logs the admin in directly; AdminProtectionIntegrationTest covers the forced change.
+    "dsaledger.admin.require-password-change=false"})
+@Import(IntegrationTestBase.CapturedMail.class)
 @AutoConfigureMockMvc
 @AutoConfigureObservability // tests turn metrics export off by default; /actuator/prometheus is part of the contract
 public abstract class IntegrationTestBase {
@@ -51,7 +63,7 @@ public abstract class IntegrationTestBase {
     }
 
     protected static final String ADMIN = "admin";
-    protected static final String ADMIN_PASSWORD = "admin-password-for-tests";
+    protected static final String ADMIN_PASSWORD = "orchard-lamp-meadow-91";
 
     @DynamicPropertySource
     static void props(DynamicPropertyRegistry r) {
@@ -71,6 +83,37 @@ public abstract class IntegrationTestBase {
         r.add("dsaledger.jobs.backoff-base", () -> "PT0.05S");
         r.add("dsaledger.jobs.backoff-max", () -> "PT0.1S");
     }
+
+    /** One email the app sent. */
+    public record Mail(String to, String subject, String body) {
+    }
+
+    /** Replaces real sending: every message is kept here for tests to read (filter by recipient). */
+    @TestConfiguration
+    static class CapturedMail {
+        @Bean
+        @Primary
+        Mailer capturingMailer() {
+            return (to, subject, body) -> SENT.add(new Mail(to, subject, body));
+        }
+    }
+
+    protected static final java.util.List<Mail> SENT = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    protected static java.util.List<Mail> mailTo(String address) {
+        return SENT.stream().filter(m -> m.to().equalsIgnoreCase(address)).toList();
+    }
+
+    /** Runs every queued account email in this context (the poller is off in tests). */
+    protected void sendQueuedEmails() throws InterruptedException {
+        for (Long id : jdbcForJobs.queryForList(
+            "SELECT id FROM job WHERE type = 'account-email' AND status = 'QUEUED' ORDER BY id", Long.class)) {
+            awaitJob(id);
+        }
+    }
+
+    @Autowired
+    protected org.springframework.jdbc.core.JdbcTemplate jdbcForJobs;
 
     @Autowired
     protected JobWorker jobWorker;
@@ -102,7 +145,7 @@ public abstract class IntegrationTestBase {
     protected String newUser(String prefix) throws Exception {
         String name = prefix + "-" + UUID.randomUUID().toString().substring(0, 8);
         JsonNode body = body(mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
-            .content(json.writeValueAsString(Map.of("username", name, "password", "password123"))))
+            .content(json.writeValueAsString(Map.of("username", name, "password", "quiet-river-stone-42"))))
             .andExpect(status().isCreated()));
         return body.get("token").asText();
     }

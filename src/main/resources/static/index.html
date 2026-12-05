@@ -71,10 +71,37 @@
   <section id="account" class="tab">
     <form id="login" class="stack">
       <input name="username" placeholder="Username" required autocomplete="username">
-      <input name="password" type="password" placeholder="Password (8+ characters)" required autocomplete="current-password">
+      <input name="password" type="password" placeholder="Password (10+ characters)" required autocomplete="current-password">
+      <input name="email" type="email" placeholder="Email (optional, register only: lets you reset a forgotten password)" autocomplete="email">
       <div class="row"><button name="action" value="login">Log in</button><button name="action" value="register">Register</button></div>
     </form>
+    <form id="forgot" class="row">
+      <input name="email" type="email" placeholder="Forgot your password? Your verified email" required autocomplete="email">
+      <button>Send reset link</button>
+    </form>
+    <form id="reset" class="row" hidden>
+      <input name="newPassword" type="password" placeholder="New password (10+ characters)" required autocomplete="new-password">
+      <button>Set new password</button>
+    </form>
     <div id="profile"></div>
+    <div id="security" hidden>
+      <form id="change-password" class="row">
+        <input name="currentPassword" type="password" placeholder="Current password" required autocomplete="current-password">
+        <input name="newPassword" type="password" placeholder="New password" required autocomplete="new-password">
+        <button>Change password</button>
+      </form>
+      <form id="change-email" class="row">
+        <input name="email" type="email" placeholder="New email" required autocomplete="email">
+        <input name="currentPassword" type="password" placeholder="Current password" required autocomplete="current-password">
+        <button>Set email</button>
+      </form>
+      <h3>Sessions</h3>
+      <ul id="session-list"></ul>
+      <div class="row"><button type="button" id="end-others">Log out other devices</button>
+        <button type="button" id="end-all">Log out everywhere</button></div>
+      <h3>Recent account activity</h3>
+      <ul id="activity-list"></ul>
+    </div>
     <form id="link-leetcode" class="row">
       <input name="username" placeholder="LeetCode username">
       <button>Link</button>
