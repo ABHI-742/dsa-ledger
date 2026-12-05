@@ -17,6 +17,7 @@ The idea comes from [Aryan1591/AlgoVerse](https://github.com/Aryan1591/AlgoVerse
 - **Auth.** 15-minute RS256 JWT access tokens (key rotation by `kid`, public keys at `/.well-known/jwks.json`, issuer, audience and payload checked) and rotating refresh tokens with reuse detection. Sessions end after 14 idle days or 30 days from login, whichever comes first; logout ends a session. The web page keeps the refresh token in an httpOnly cookie and the access token in memory only. Login, register and refresh are rate limited per IP (refresh in its own, larger bucket), lecture questions per user, every other write per user, and costly endpoints (problem import, lecture ingest, LeetCode sync) by their own route limits (429 with `Retry-After`). `X-Forwarded-For` is honored only from trusted proxies, so a client cannot pick its own IP.
 - **Roles.** USER, MODERATOR (manages problems, lectures and their jobs) and ADMIN (also roles and the audit log). Each staff endpoint checks a permission such as `problems:write`, read from the user's current role in the database; a test fails if an admin endpoint ships without one. Staff actions land in the audit log.
 - **Input safety.** Problem and lecture links must be `http(s)` URLs (checked on input, in the database and again in the page), so a `javascript:` link cannot be planted. Request bodies are capped at 1 MB, 8 MB for admin uploads (413 above it).
+- **Browser security headers.** A strict Content-Security-Policy (scripts, styles and API calls from this origin only; no inline script), HSTS on HTTPS, `Referrer-Policy: no-referrer`, a Permissions-Policy that turns off unused browser features, and same-origin opener and resource policies. CORS is off unless `CORS_ALLOWED_ORIGINS` lists a frontend's origin; even then no credentials, and the refresh-cookie flow stays same-origin.
 - **Idempotency keys.** Any authenticated POST accepts `Idempotency-Key`. A retried request gets the first response back instead of creating a second cohort or lecture.
 - **Ops.** Liveness and readiness probes; Prometheus metrics (HTTP plus `dsaledger_*` counters, timers and gauges for jobs, sync, RAG, leaderboard fallbacks, rate limiting and the circuit breaker); OpenTelemetry traces over OTLP (Jaeger in Compose); request IDs in headers, logs and error bodies; RFC 9457 problem-detail errors; Kubernetes manifests; k6 load-test scripts.
 - **Web page.** A dependency-free HTML/JS page at `/` covers the features above. OpenAPI docs are at `/swagger-ui.html`.
@@ -83,7 +84,7 @@ MiniLM clearly beats the lexical embedder, most of all on paraphrased questions 
 
 ## Tests
 
-`./mvnw verify` runs 191 tests in 39 classes, in 69 s on the machine below, including starting the PostgreSQL and Redis containers.
+`./mvnw verify` runs 203 tests in 41 classes, in 68 s on the machine below, including starting the PostgreSQL and Redis containers.
 
 - **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); Reciprocal Rank Fusion; the hashing embedder; insights rules; extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the circuit breaker (opens on outages, not on unknown users, fails fast when open); which links count as safe (`javascript:`, `data:`, user info, hidden whitespace refused). LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses; no real external API is called.
 - **Integration (Testcontainers: `pgvector/pgvector:pg16`, `redis:7-alpine`),** with the real Flyway migrations and seed:
@@ -94,6 +95,8 @@ MiniLM clearly beats the lexical embedder, most of all on paraphrased questions 
   - **Idempotency:** a repeated key replays the response (same cohort id, `Idempotent-Replayed: true`); a different body with the same key is 422; keys are per user.
   - **RAG:** ingest returns 202 and the lecture becomes READY through its job; the right lecture, excerpt and timestamp come back; a job for a deleted lecture dies without retries; re-indexing rebuilds stale lectures, skips ones with no stored transcript, and a failed re-index leaves a lecture READY on its old chunks; plus the retrieval evaluation above.
   - **Input safety:** script links refused on import and lecture ingest, by the database too; bodies over the limit get 413, including a chunked body cut off mid-stream (real Tomcat); admin endpoints take larger bodies.
+  - **CORS:** a listed origin passes the preflight and reads exposed headers; other origins, other methods and `X-Token-Transport` are refused; no credentials; with no list, no CORS headers at all.
+  - **Headers:** the page, API responses and errors carry the strict policy and the other headers; Swagger UI gets inline styles but never inline script; HSTS only over HTTPS; the page itself has no inline script, style or handler the policy would block.
   - Plus catalog, cohorts, admin import, insights, request IDs, health, Prometheus and OpenAPI.
 
 CI runs the same suite with `DSALEDGER_REQUIRE_MODEL=true`, so a missing model fails the build instead of skipping the MiniLM tests, and adds the evaluation table to the run summary.
@@ -188,6 +191,7 @@ All optional environment variables:
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_AUTH`, `SMTP_STARTTLS` | unset, `587`, ..., `true`, `true` | SMTP server for `MAIL_PROVIDER=smtp` |
 | `APP_BASE_URL` | `http://localhost:8080` | Public URL that links in emails point to |
 | `AUDIT_RETENTION` | `P365D` | How long security events are kept |
+| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated origins of other frontends allowed to call the API (no wildcard, no credentials) |
 | `MAX_REQUEST_BODY`, `MAX_ADMIN_REQUEST_BODY` | `1MB`, `8MB` | Largest request body accepted; the admin limit applies under `/api/admin` (lecture transcripts, problem imports) |
 | `RATE_LIMIT_ENABLED` | `true` | Login, register and password endpoints 10/min per IP; refresh 60/min per IP (its own bucket); questions 30/min per user; other writes 120/min per user; per-route limits in `dsaledger.rate-limit.routes` |
 | `TRUSTED_PROXIES` | loopback only | Regex of proxy addresses allowed to set `X-Forwarded-For` / `-Proto`. Behind an ingress, set it to the ingress controller's addresses |
@@ -236,7 +240,8 @@ Java 21 (virtual threads), Spring Boot 3.4 (Web, Data JPA, JDBC, Security with t
   - Signing keys sit in an environment variable or file, not in a KMS or HSM, so anyone who can read the pod's secrets can mint tokens. Key rotation is manual (three deploys).
   - There is no multi-factor login. Password reset depends on email, so an attacker who controls the user's mailbox can reset the password; the user gets a notice at that address, and the audit log records it.
   - The breached-password check needs outbound HTTPS to api.pwnedpasswords.com. Without it, sign-ups fall back to the local rules and a metric counts the misses.
-  - An XSS bug could still use the in-memory access token while the page is open (at most 15 minutes per token), though it can no longer read the refresh token.
+  - An XSS bug that got past the Content-Security-Policy could still use the in-memory access token while the page is open (at most 15 minutes per token), though it can no longer read the refresh token.
+  - Swagger UI's policy allows inline styles (not scripts), which its rendering needs. Turning Swagger off outside dev is a later step.
   - Prometheus and health endpoints are unauthenticated and belong behind a private network.
 - **Rate limits fall back to per-replica memory when Redis is down,** so during an outage the effective limit is the configured limit times the replica count.
 - **Insights load the whole catalog per request:** fine for hundreds of problems, not for tens of thousands.

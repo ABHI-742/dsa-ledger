@@ -56,6 +56,9 @@ public class SecurityConfig {
             // API calls use bearer tokens, which a browser never attaches by itself, so Spring's CSRF tokens are
             // not needed. The one cookie (the refresh token, sent only to /api/auth) is guarded in RefreshCookie.
             .csrf(csrf -> csrf.disable())
+            .headers(SecurityHeaders.customizer())
+            // Uses CorsConfig's allow-list; with none configured, no origin gets cross-origin access.
+            .cors(org.springframework.security.config.Customizer.withDefaults())
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers("/", "/index.html", "/app.js", "/style.css", "/favicon.ico").permitAll()

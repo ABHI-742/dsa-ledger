@@ -124,7 +124,10 @@ Endpoints check permissions, never role names. Which role has which permission i
 | Faking the client IP to dodge per-IP limits | `X-Forwarded-For` honored only from `TRUSTED_PROXIES` (default loopback); anyone else's header is ignored | Tomcat `RemoteIpValve`, `server.tomcat.remoteip.internal-proxies` |
 | Duplicate writes from client retries | `Idempotency-Key` replays the first response | `IdempotencyFilter` |
 | CSRF | Not applicable: no cookies, bearer tokens only, so CSRF protection is off | `SecurityConfig` |
-| XSS in the web page | All server text is inserted with `textContent`, never `innerHTML`. The refresh token is an httpOnly cookie script cannot read, and the access token lives in memory only | `static/app.js`, `RefreshCookie` |
+| XSS in the web page | All server text is inserted with `textContent`, never `innerHTML`. A strict Content-Security-Policy runs only this origin's script file, so injected or inline script does not run. The refresh token is an httpOnly cookie script cannot read, and the access token lives in memory only | `static/app.js`, `SecurityHeaders`, `RefreshCookie` |
+| Clickjacking, leaking the page URL to linked sites, other sites holding our window | `frame-ancestors 'none'` and `X-Frame-Options: DENY`; `Referrer-Policy: no-referrer`; `Cross-Origin-Opener-Policy` and `-Resource-Policy: same-origin` | `SecurityHeaders` |
+| Other sites calling the API from a user's browser | CORS only for listed origins (none by default), without credentials; the cookie header `X-Token-Transport` is never allowed cross-origin | `CorsConfig` |
+| A downgrade to plain HTTP | HSTS for one year on every HTTPS response (HTTPS as reported by a trusted proxy) | `SecurityHeaders` |
 | Script links (`javascript:`, `data:`) planted in a problem or lecture URL | Only absolute `http(s)` URLs with a host and no user info are accepted; the database refuses other schemes (V12); links read back are filtered again; the web page drops any non-http(s) `href` | `@WebUrl`, `WebUrls`, V12 migration, `safeUrl` in `app.js` |
 | Huge request bodies exhausting memory | Bodies over 1 MB (8 MB under `/api/admin`) get 413: at once when `Content-Length` says so, else as soon as the count passes the limit | `RequestSizeFilter` |
 | CSRF on the refresh cookie | The cookie is `SameSite=Strict`, scoped to `/api/auth`, and used only with the `X-Token-Transport: cookie` header (which needs a CORS preflight this server never grants), a matching `Origin` and no `Sec-Fetch-Site: cross-site` | `RefreshCookie` |
@@ -212,6 +215,30 @@ Spring Security's `PasswordEncoder` interface hides the algorithm. The bean is a
 - A route looks like `{name, method, path, key: user|ip, per-minute, burst}`. Startup fails on a route without a name, a path or a positive limit.
 - **Client IP.** Tomcat replaces the connection address with the `X-Forwarded-For` address only when the connection comes from a proxy matching `TRUSTED_PROXIES`. The default is loopback, which suits Compose, where clients connect directly. Behind an ingress, set it to the ingress controller's addresses and let only the ingress reach the pods; otherwise every client shares the ingress's IP in the per-IP limits.
 
+### Browser security headers
+
+`SecurityHeaders` adds these to every response, on top of Spring Security's `nosniff`, `X-Frame-Options: DENY` and no-cache:
+
+| Header | Value | Why |
+|---|---|---|
+| `Content-Security-Policy` | `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` | Only this origin's script and stylesheet run, and the page can only call this API. An injected `<script>`, inline handler or `javascript:` link does nothing |
+| `Content-Security-Policy` on `/swagger-ui/**`, `/v3/api-docs/**` | the same, plus `'unsafe-inline'` for styles only | Swagger UI styles elements inline; its scripts are still files from this origin |
+| `Strict-Transport-Security` | `max-age=31536000` | Browsers use HTTPS only for a year. Sent on HTTPS requests only; behind the ingress that is a request a trusted proxy marked `X-Forwarded-Proto: https`. No `includeSubDomains`, since the app may not own its domain's other hosts |
+| `Referrer-Policy` | `no-referrer` | Opening a problem or lecture link tells that site nothing |
+| `Permissions-Policy` | camera, microphone, geolocation, payment, USB and others set to `()` | Injected code cannot ask for features the page never uses |
+| `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy` | `same-origin` | Other sites cannot keep a handle on our window or embed our responses |
+
+- The web page keeps no inline script, style or event handler, and a test fails if one is added.
+
+### CORS
+
+`CorsConfig` lets a frontend on another origin (a separate SPA, a dev server) call the API. It is off until `CORS_ALLOWED_ORIGINS` lists origins.
+
+- Only the exact origins listed, for `/api/**` and the JWKS endpoint. A preflight or request from any other origin gets 403. Startup fails on a wildcard, a path or a non-http(s) origin.
+- Methods `GET`, `POST`, `PUT`, `PATCH`, `DELETE`; request headers `Authorization`, `Content-Type`, `Idempotency-Key`, `X-Request-Id`; exposed `Retry-After`, `X-Request-Id`, `Idempotent-Replayed`, `Location`. Preflights are cached for an hour.
+- **No credentials.** A cross-origin frontend sends the bearer token and keeps its refresh token in the body flow. Browsers never pair the refresh cookie with a cross-origin response.
+- **`X-Token-Transport` is never allowed,** so the cookie flow stays same-origin: its CSRF defence relies on that preflight failing, and `CorsIntegrationTest` checks it does, even for an allowed origin.
+
 ### Login backoff
 
 The per-IP rate limit stops one client from guessing quickly. `LoginThrottle` stops many clients from sharing the work against one account.
@@ -234,7 +261,7 @@ Access tokens carry the version they were issued under (the `tv` claim). `TokenV
 | Holding another site's credentials | LeetCode is read by public username only, no session cookie | `LeetCodeGraphQlClient` |
 | Container breakout | Non-root user 10001, read-only root filesystem, all capabilities dropped, restricted Pod Security | `Dockerfile`, `deploy/k8s` |
 
-Known gaps are listed in the README's Limitations: an XSS bug could still use the in-memory access token while the page is open, and the metrics endpoint is unauthenticated, so it must sit on a private network.
+Known gaps are listed in the README's Limitations: an XSS bug that got past the CSP could still use the in-memory access token while the page is open, and the metrics endpoint is unauthenticated, so it must sit on a private network.
 
 
 ### Sessions
