@@ -1,10 +1,8 @@
 package com.abhi.dsaledger.user;
 
 import java.util.Collection;
-import java.util.List;
 
 import org.springframework.security.core.GrantedAuthority;
-import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.userdetails.UserDetails;
 
 /** The view of an {@link AppUser} that Spring Security's password authentication works with. */
@@ -19,7 +17,7 @@ public record AccountUserDetails(long id, String username, String passwordHash, 
 
     @Override
     public Collection<? extends GrantedAuthority> getAuthorities() {
-        return List.of(new SimpleGrantedAuthority("ROLE_" + role.name()));
+        return role.authorities();
     }
 
     @Override

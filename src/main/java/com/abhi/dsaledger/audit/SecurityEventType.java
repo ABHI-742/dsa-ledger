@@ -18,5 +18,12 @@ public enum SecurityEventType {
     EMAIL_CHANGED,
     EMAIL_VERIFIED,
     ADMIN_CREATED,
-    ROLE_CHANGED
+    ROLE_CHANGED,
+    // Staff actions: user_id is who did it, details name the target.
+    PROBLEMS_IMPORTED,
+    PROBLEM_DELETED,
+    LECTURE_ADDED,
+    LECTURES_REINDEXED,
+    LECTURE_DELETED,
+    JOB_RETRIED
 }

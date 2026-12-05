@@ -55,7 +55,7 @@ flowchart TB
     subgraph Chain["Spring Security filter chain, per request"]
         direction TB
         F1["Bearer token check<br/>RS256 signature by kid, type,<br/>issuer, audience, payload, session"] --> F2["Rate limit<br/>GCRA in Redis"]
-        F2 --> F3["Authorization rules<br/>public / user / ADMIN"]
+        F2 --> F3["Authorization<br/>path rules, then a permission<br/>check on every staff method"]
     end
     subgraph App["Inside the app"]
         V["Bean Validation on every request body<br/>password policy on sign-up"]
@@ -75,10 +75,28 @@ flowchart TB
 | Rule | Paths |
 |---|---|
 | Public | `/`, static files, `/actuator/health/**`, `/actuator/info`, `/actuator/prometheus`, OpenAPI docs, `/api/auth/**`, `GET /api/problems/**`, `GET /api/topics`, `GET /api/leaderboard`, `GET /api/lectures` |
-| `ROLE_ADMIN` | `/api/admin/**` |
+| Staff roles (`MODERATOR`, `ADMIN`) | `/api/admin/**`, as a first gate; each method then checks its permission |
 | Any signed-in user | everything else |
 
-On top of the role rules, resource ownership is checked in code: a cohort's board is visible to members only, and a job only to its owner or an admin. Both answer 404 rather than 403, so IDs cannot be probed.
+On top of these rules, resource ownership is checked in code: a cohort's board is visible to members only, and a job only to its owner or staff with `jobs:read`. Both answer 404 rather than 403, so IDs cannot be probed.
+
+### Roles and permissions
+
+Endpoints check permissions, never role names. Which role has which permission is decided in one place, `AppUser.Role`.
+
+| Permission | What it allows | USER | MODERATOR | ADMIN |
+|---|---|---|---|---|
+| `problems:write` | Import and delete catalog problems | | yes | yes |
+| `lectures:write` | Add, reindex and delete lectures | | yes | yes |
+| `jobs:read` | See any user's job, list jobs, queue stats | | yes | yes |
+| `jobs:manage` | Retry dead jobs | | yes | yes |
+| `users:manage` | Change roles | | | yes |
+| `audit:read` | Read the security audit log across accounts | | | yes |
+
+- A role grants `ROLE_<name>` plus one authority per permission. Every `/api/admin` method carries `@PreAuthorize("hasAuthority('<permission>')")` (method security), behind the path gate.
+- **Deny by default:** `RoleBasedAccessIntegrationTest` lists every `/api/admin` endpoint from Spring's handler mappings and fails if one has no permission check, or checks a permission that does not exist.
+- The database refuses any role but `USER`, `MODERATOR` and `ADMIN` (check constraint, V11).
+- Adding a role is a new `Role` constant with its permissions, plus the check constraint.
 
 ### Threats and the control for each
 
@@ -99,6 +117,7 @@ On top of the role rules, resource ownership is checked in code: a cohort's boar
 | Leaking internals in errors | Every failure, including 401/403 from the security chain, is problem JSON with a fixed message and a `requestId`; stack traces only in logs | `ApiExceptionHandler`, `ProblemSecurityHandlers` |
 | Token forgery | RS256 asymmetric signing keys picked by `kid`; only RS256 accepted (no `none`, no HMAC); header type `at+jwt`; issuer and audience required; payload shape checked | `JwtKeys`, `SecurityConfig.jwtDecoder`, `AccessTokenClaimsValidator` |
 | Another service needing to verify tokens | Public keys at `/.well-known/jwks.json`; the private key never leaves this service | `JwksController` |
+| A new admin endpoint shipped without a check | Method-level permission check on every staff endpoint, behind the path gate; a test fails if any `/api/admin` method lacks one | `@PreAuthorize`, `RoleBasedAccessIntegrationTest` |
 | Demoted admin keeps rights until token expiry | Authorization uses the role in the database (cached 60 s, bumped on change); a role change also ends the user's access tokens | `TokenVersionValidator`, `UserAdminController` |
 | Cost abuse of the LLM | Questions limited to 30/min per user | `RateLimitFilter` |
 | Duplicate writes from client retries | `Idempotency-Key` replays the first response | `IdempotencyFilter` |
@@ -155,11 +174,12 @@ Every request runs these checks in order:
 
 ### Roles
 
-`PUT /api/admin/users/{id}/role` grants or removes ADMIN.
+`PUT /api/admin/users/{id}/role` sets a user's role to `USER`, `MODERATOR` or `ADMIN` (needs `users:manage`).
 
 - The change raises the user's token version, so their current access tokens stop working. Their refresh token stays valid, and the next refresh carries the new role.
 - The last admin cannot be demoted: the check locks the admin rows.
 - Each change is recorded as `ROLE_CHANGED`, including who made it.
+- Staff actions are recorded too, against the staff member who did them, with the target in the details: `PROBLEMS_IMPORTED`, `PROBLEM_DELETED`, `LECTURE_ADDED`, `LECTURES_REINDEXED`, `LECTURE_DELETED`, `JOB_RETRIED`.
 
 ### Password storage
 
@@ -257,10 +277,10 @@ On sign-up, password change and reset, a password that passes the local rules is
 
 `security_event` records each account-security event: type, user ID and the username as typed, IP, user agent, request ID, and JSON details.
 
-- Events: registration, login success, failure, lockout and lock rejection, logout, ending sessions, refresh token reuse, password change, reset request, completion and rejection, email change and verification, admin creation.
+- Events: registration, login success, failure, lockout and lock rejection, logout, ending sessions, refresh token reuse, password change, reset request, completion and rejection, email change and verification, admin creation, role changes, and staff actions on content and jobs.
 - Each row is written in its own transaction, so a failed login is recorded although its request rolls back. A failed write is logged and counted but never fails the request.
 - A database trigger refuses `UPDATE`. A scheduled job deletes rows older than `AUDIT_RETENTION` (365 days by default).
-- Users read their own events at `GET /api/me/security-events`. Admins query all of them at `GET /api/admin/security-events`.
+- Users read their own events at `GET /api/me/security-events`. Admins (`audit:read`) query all of them at `GET /api/admin/security-events`.
 
 ---
 

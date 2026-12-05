@@ -13,8 +13,9 @@ The idea comes from [Aryan1591/AlgoVerse](https://github.com/Aryan1591/AlgoVerse
 - **LeetCode sync as a background job.** Link a public LeetCode username; `POST /api/me/sync` queues a job and returns 202 with its id. Accepted submissions are matched to the catalog by slug and recorded once, keeping the earliest acceptance. Network and server errors are retried with exponential backoff; "user does not exist" fails at once. Calls go through a circuit breaker and a client-side rate limit.
 - **Leaderboards.** Easy 1, Medium 3, Hard 5 points per solve. Ties share a rank (1, 2, 2, 4) and are ordered by who got there first. The global board and "my rank" come from a Redis sorted set. Cohort boards (joined with an 8-character code, visible to members only) come from SQL.
 - **Insights.** Per learner: solved counts, coverage per topic, the three weakest topics, streaks, five suggested next problems from the weak topics, and lectures tagged with them. With an LLM configured, `?narrative=true` adds a short coaching paragraph.
-- **Lecture Q&A (hybrid RAG).** Admins add a lecture from a WebVTT, SRT or plain-text transcript; the call returns 202 and a job indexes it. Transcripts are parsed into timed cues, chunked with overlap, embedded with all-MiniLM-L6-v2 running in-process on ONNX Runtime, and stored in pgvector and a Postgres full-text index. A question runs both searches and fuses the rankings with Reciprocal Rank Fusion. With an LLM the answer cites sources as `[S1]`; without one, the closest sentences are quoted. Every source carries its timestamp and a deep link (`&t=75s` for YouTube).
+- **Lecture Q&A (hybrid RAG).** Moderators and admins add a lecture from a WebVTT, SRT or plain-text transcript; the call returns 202 and a job indexes it. Transcripts are parsed into timed cues, chunked with overlap, embedded with all-MiniLM-L6-v2 running in-process on ONNX Runtime, and stored in pgvector and a Postgres full-text index. A question runs both searches and fuses the rankings with Reciprocal Rank Fusion. With an LLM the answer cites sources as `[S1]`; without one, the closest sentences are quoted. Every source carries its timestamp and a deep link (`&t=75s` for YouTube).
 - **Auth.** 15-minute RS256 JWT access tokens (key rotation by `kid`, public keys at `/.well-known/jwks.json`, issuer, audience and payload checked) and rotating refresh tokens with reuse detection. Sessions end after 14 idle days or 30 days from login, whichever comes first; logout ends a session. The web page keeps the refresh token in an httpOnly cookie and the access token in memory only. Login, register and refresh are rate limited per IP (refresh in its own, larger bucket), lecture questions per user (429 with `Retry-After`).
+- **Roles.** USER, MODERATOR (manages problems, lectures and their jobs) and ADMIN (also roles and the audit log). Each staff endpoint checks a permission such as `problems:write`, read from the user's current role in the database; a test fails if an admin endpoint ships without one. Staff actions land in the audit log.
 - **Idempotency keys.** Any authenticated POST accepts `Idempotency-Key`. A retried request gets the first response back instead of creating a second cohort or lecture.
 - **Ops.** Liveness and readiness probes; Prometheus metrics (HTTP plus `dsaledger_*` counters, timers and gauges for jobs, sync, RAG, leaderboard fallbacks, rate limiting and the circuit breaker); OpenTelemetry traces over OTLP (Jaeger in Compose); request IDs in headers, logs and error bodies; RFC 9457 problem-detail errors; Kubernetes manifests; k6 load-test scripts.
 - **Web page.** A dependency-free HTML/JS page at `/` covers the features above. OpenAPI docs are at `/swagger-ui.html`.
@@ -86,7 +87,7 @@ MiniLM clearly beats the lexical embedder, most of all on paraphrased questions 
 - **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); Reciprocal Rank Fusion; the hashing embedder; insights rules; extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the circuit breaker (opens on outages, not on unknown users, fails fast when open). LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses; no real external API is called.
 - **Integration (Testcontainers: `pgvector/pgvector:pg16`, `redis:7-alpine`),** with the real Flyway migrations and seed:
   - **Job queue:** 8 threads claiming 60 jobs concurrently never claim one twice; dedupe while pending but not after; an expired lease is taken over and the old worker's late "complete" is rejected; a lease expiring on the last attempt buries the job; retry then success; retries exhausted, then DEAD, then requeue; a permanent failure skips retries.
-  - **Sync:** the job records matches once with the earliest acceptance; a second click while queued returns the same job; only the owner or an admin can read the job; an unknown user fails in one attempt; a 502 is retried and then succeeds.
+  - **Sync:** the job records matches once with the earliest acceptance; a second click while queued returns the same job; only the owner or staff can read the job; an unknown user fails in one attempt; a 502 is retried and then succeeds.
   - **Leaderboard:** the Redis and Postgres paths agree on order, ties and ranks; with Redis failing, reads fall back to Postgres.
   - **Auth:** refresh rotation; reuse revokes the family; logout ends one session but not another; the rate limit returns 429 with `Retry-After` per IP; the Lua script and the in-memory fallback.
   - **Idempotency:** a repeated key replays the response (same cohort id, `Idempotent-Replayed: true`); a different body with the same key is 422; keys are per user.
@@ -204,17 +205,17 @@ For example: `LLM_PROVIDER=anthropic LLM_MODEL=claude-haiku-5-5 LLM_API_KEY=... 
 | `PUT /api/me/email` | user | Set a new email (needs the current password); a confirmation link is mailed to it |
 | `GET /api/me/sessions`, `DELETE /api/me/sessions/{id}`, `DELETE /api/me/sessions[?all=true]` | user | List sessions; end one; end all others, or all including this one |
 | `GET /api/me/security-events` | user | My account activity (logins, password and session changes) |
-| `GET /api/admin/security-events?userId=&type=` | admin | Security audit log |
-| `PUT /api/admin/users/{id}/role` | admin | Grant or remove ADMIN (takes effect on the next request; the last admin stays) |
+| `GET /api/admin/security-events?userId=&type=` | admin (`audit:read`) | Security audit log, including staff actions |
+| `PUT /api/admin/users/{id}/role` | admin (`users:manage`) | Set the role to USER, MODERATOR or ADMIN (takes effect on the next request; the last admin stays) |
 | `GET /.well-known/jwks.json` | anyone | Public keys for verifying access tokens |
 | `POST/DELETE /api/me/solved/{slug}` | user | Mark or unmark |
 | `PUT /api/me/leetcode`, `POST /api/me/sync` | user | Link LeetCode, queue a sync (202) |
-| `GET /api/jobs/{id}` | owner or admin | Job status and result |
+| `GET /api/jobs/{id}` | owner, or moderator/admin | Job status and result |
 | `POST /api/cohorts`, `POST /api/cohorts/join`, `GET /api/cohorts`, `GET /api/cohorts/{id}/leaderboard`, `DELETE /api/cohorts/{id}/members/me` | user | Cohorts |
 | `GET /api/lectures`, `POST /api/lectures/ask` | anyone / user | Lecture list, Q&A |
-| `POST /api/admin/problems/import`, `DELETE /api/admin/problems/{slug}` | admin | Catalog admin |
-| `POST /api/admin/lectures` (202), `POST /api/admin/lectures/reindex`, `DELETE /api/admin/lectures/{id}` | admin | Lecture admin |
-| `GET /api/admin/jobs?status=DEAD`, `GET /api/admin/jobs/stats`, `POST /api/admin/jobs/{id}/retry` | admin | Job admin |
+| `POST /api/admin/problems/import`, `DELETE /api/admin/problems/{slug}` | moderator, admin (`problems:write`) | Catalog admin |
+| `POST /api/admin/lectures` (202), `POST /api/admin/lectures/reindex`, `DELETE /api/admin/lectures/{id}` | moderator, admin (`lectures:write`) | Lecture admin |
+| `GET /api/admin/jobs?status=DEAD`, `GET /api/admin/jobs/stats`, `POST /api/admin/jobs/{id}/retry` | moderator, admin (`jobs:read`, retry `jobs:manage`) | Job admin |
 
 ## Tech stack
 

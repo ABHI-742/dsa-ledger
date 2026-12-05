@@ -1,5 +1,11 @@
 package com.abhi.dsaledger.rag;
 
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import com.abhi.dsaledger.audit.SecurityAudit;
+import com.abhi.dsaledger.audit.SecurityEventType;
+import java.util.Map;
 import java.time.Instant;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -45,38 +51,49 @@ public class LectureController {
     private final LectureService service;
     private final LectureRepository lectures;
     private final ChunkStore chunks;
+    private final SecurityAudit audit;
 
-    public LectureController(LectureService service, LectureRepository lectures, ChunkStore chunks) {
+    public LectureController(LectureService service, LectureRepository lectures, ChunkStore chunks,
+                             SecurityAudit audit) {
         this.service = service;
         this.lectures = lectures;
         this.chunks = chunks;
+        this.audit = audit;
     }
 
     /**
-     * Admin: add a lecture from its WebVTT / SRT / plain-text transcript. Returns 202 at once; a background
+     * Add a lecture from its WebVTT / SRT / plain-text transcript. Returns 202 at once; a background
      * job embeds it, and GET /api/jobs/{jobId} or the lecture's status shows when it is READY.
      */
     @PostMapping("/api/admin/lectures")
+    @PreAuthorize("hasAuthority('lectures:write')")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    public LectureService.Submitted ingest(@Valid @RequestBody IngestRequest req) {
-        return service.submit(req.title().trim(), req.videoUrl(),
+    public LectureService.Submitted ingest(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody IngestRequest req) {
+        LectureService.Submitted submitted = service.submit(req.title().trim(), req.videoUrl(),
             req.topics().stream().map(t -> t.trim().toLowerCase()).collect(Collectors.toSet()), req.transcript());
+        audit.recordStaffAction(SecurityEventType.LECTURE_ADDED, jwt, Map.of("title", req.title().trim()));
+        return submitted;
     }
 
-    /** Admin: re-embed every lecture indexed with a different model than the current one. */
+    /** Re-embed every lecture indexed with a different model than the current one. */
     @PostMapping("/api/admin/lectures/reindex")
+    @PreAuthorize("hasAuthority('lectures:write')")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    public LectureService.Reindex reindex() {
-        return service.reindexStale();
+    public LectureService.Reindex reindex(@AuthenticationPrincipal Jwt jwt) {
+        LectureService.Reindex r = service.reindexStale();
+        audit.recordStaffAction(SecurityEventType.LECTURES_REINDEXED, jwt, Map.of());
+        return r;
     }
 
     @DeleteMapping("/api/admin/lectures/{id}")
+    @PreAuthorize("hasAuthority('lectures:write')")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void delete(@PathVariable long id) {
+    public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable long id) {
         if (!lectures.existsById(id)) {
             throw ApiException.notFound("lecture");
         }
         lectures.deleteById(id);
+        audit.recordStaffAction(SecurityEventType.LECTURE_DELETED, jwt, Map.of("lecture", id));
     }
 
     @GetMapping("/api/lectures")

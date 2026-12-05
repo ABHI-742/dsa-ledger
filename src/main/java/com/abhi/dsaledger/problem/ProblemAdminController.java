@@ -1,5 +1,11 @@
 package com.abhi.dsaledger.problem;
 
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import com.abhi.dsaledger.audit.SecurityAudit;
+import com.abhi.dsaledger.audit.SecurityEventType;
+import java.util.Map;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
@@ -39,16 +45,20 @@ public class ProblemAdminController {
 
     private final ProblemRepository problems;
     private final ScoreService scores;
+    private final SecurityAudit audit;
 
-    public ProblemAdminController(ProblemRepository problems, ScoreService scores) {
+    public ProblemAdminController(ProblemRepository problems, ScoreService scores, SecurityAudit audit) {
         this.problems = problems;
         this.scores = scores;
+        this.audit = audit;
     }
 
     /** Upserts by slug, so the same file can be imported again after edits. */
     @PostMapping("/import")
+    @PreAuthorize("hasAuthority('problems:write')")
     @Transactional
-    public ImportResult importProblems(@RequestBody @Size(min = 1, max = 1000) List<@Valid ProblemInput> input) {
+    public ImportResult importProblems(@AuthenticationPrincipal Jwt jwt,
+                                       @RequestBody @Size(min = 1, max = 1000) List<@Valid ProblemInput> input) {
         long distinct = input.stream().map(ProblemInput::slug).distinct().count();
         if (distinct != input.size()) {
             throw ApiException.badRequest("duplicate slugs in import");
@@ -71,16 +81,19 @@ public class ProblemAdminController {
         // A difficulty change moves scores. Flush first: the recompute is SQL and must see the JPA updates.
         problems.flush();
         scores.recomputeAll();
+        audit.recordStaffAction(SecurityEventType.PROBLEMS_IMPORTED, jwt, Map.of("created", created, "updated", updated));
         return new ImportResult(created, updated);
     }
 
     @DeleteMapping("/{slug}")
+    @PreAuthorize("hasAuthority('problems:write')")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional
-    public void delete(@PathVariable String slug) {
+    public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable String slug) {
         Problem p = problems.findBySlug(slug).orElseThrow(() -> ApiException.notFound("problem"));
         problems.delete(p);
         problems.flush();
         scores.recomputeAll();
+        audit.recordStaffAction(SecurityEventType.PROBLEM_DELETED, jwt, Map.of("problem", slug));
     }
 }

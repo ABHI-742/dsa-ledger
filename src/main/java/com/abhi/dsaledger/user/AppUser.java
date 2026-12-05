@@ -1,5 +1,15 @@
 package com.abhi.dsaledger.user;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import java.time.Instant;
 
 import jakarta.persistence.Column;
@@ -19,7 +29,49 @@ import org.hibernate.annotations.DynamicUpdate;
 @Table(name = "app_user")
 public class AppUser {
 
-    public enum Role { USER, ADMIN }
+    /**
+     * Roles and the permissions each grants. USER has none: everything a learner does is checked by ownership.
+     * MODERATOR looks after content (problems, lectures) and the jobs that index it. ADMIN can do everything,
+     * including managing roles and reading the audit log.
+     */
+    public enum Role {
+        USER(EnumSet.noneOf(Permission.class)),
+        MODERATOR(EnumSet.of(Permission.PROBLEMS_WRITE, Permission.LECTURES_WRITE, Permission.JOBS_READ,
+            Permission.JOBS_MANAGE)),
+        ADMIN(EnumSet.allOf(Permission.class));
+
+        private final Set<Permission> permissions;
+
+        Role(Set<Permission> permissions) {
+            this.permissions = Collections.unmodifiableSet(permissions);
+        }
+
+        public Set<Permission> permissions() {
+            return permissions;
+        }
+
+        public boolean can(Permission permission) {
+            return permissions.contains(permission);
+        }
+
+        /** {@code ROLE_<name>} plus one authority per permission, as Spring Security checks them. */
+        public List<GrantedAuthority> authorities() {
+            List<GrantedAuthority> list = new ArrayList<>();
+            list.add(new SimpleGrantedAuthority("ROLE_" + name()));
+            permissions.forEach(p -> list.add(new SimpleGrantedAuthority(p.authority())));
+            return List.copyOf(list);
+        }
+
+        /** Roles with at least one permission: the only ones let into {@code /api/admin/**} at all. */
+        public static String[] staff() {
+            return Arrays.stream(values()).filter(r -> !r.permissions.isEmpty()).map(Enum::name)
+                .toArray(String[]::new);
+        }
+
+        public static Optional<Role> parse(String name) {
+            return Arrays.stream(values()).filter(r -> r.name().equals(name)).findFirst();
+        }
+    }
 
     public enum SyncStatus { NEVER, QUEUED, RUNNING, OK, FAILED }
 

@@ -1,5 +1,6 @@
 package com.abhi.dsaledger.user;
 
+import org.springframework.security.access.prepost.PreAuthorize;
 import java.util.Map;
 
 import com.abhi.dsaledger.audit.SecurityAudit;
@@ -38,11 +39,12 @@ public class UserAdminController {
     }
 
     /**
-     * Grants or removes the admin role. Takes effect on the user's next request: authorization reads the role
+     * Sets a user's role (USER, MODERATOR or ADMIN). Takes effect on the user's next request: authorization reads the role
      * from the database, and the user's current access tokens stop working (their next refresh carries the new
      * role). The last admin cannot be demoted.
      */
     @PutMapping("/api/admin/users/{id}/role")
+    @PreAuthorize("hasAuthority('users:manage')")
     @Transactional
     public Map<String, Object> changeRole(@AuthenticationPrincipal Jwt jwt, @PathVariable long id,
                                           @Valid @RequestBody RoleChange req) {

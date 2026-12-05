@@ -59,6 +59,12 @@ public class SecurityAudit {
         this.retention = props.audit().retention();
     }
 
+    /** A staff action (content or job change): recorded against the staff member who did it. */
+    public void recordStaffAction(SecurityEventType type, org.springframework.security.oauth2.jwt.Jwt actor,
+                                  Map<String, ?> details) {
+        record(type, com.abhi.dsaledger.auth.CurrentUser.id(actor), actor.getClaimAsString("username"), details);
+    }
+
     public void record(SecurityEventType type, Long userId, String username) {
         record(type, userId, username, Map.of());
     }

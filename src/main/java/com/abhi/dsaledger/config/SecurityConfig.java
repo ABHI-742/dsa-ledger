@@ -26,7 +26,6 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
-import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
@@ -36,8 +35,11 @@ import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import com.abhi.dsaledger.user.AppUser;
 
 @Configuration
+@EnableMethodSecurity
 public class SecurityConfig {
 
     @Bean
@@ -63,7 +65,8 @@ public class SecurityConfig {
                 .requestMatchers("/api/auth/**").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/problems/**", "/api/topics", "/api/leaderboard",
                     "/api/lectures").permitAll()
-                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                // A first gate: staff roles only. Each admin method then checks its own permission.
+                .requestMatchers("/api/admin/**").hasAnyRole(AppUser.Role.staff())
                 .anyRequest().authenticated())
             .exceptionHandling(e -> e.authenticationEntryPoint(problems.entryPoint())
                 .accessDeniedHandler(problems.accessDeniedHandler()))
@@ -76,13 +79,14 @@ public class SecurityConfig {
 
     /**
      * Authorities come from the user's role in the database (read while validating the token), not from the
-     * token's role claim, so a demoted admin loses admin rights on the next request.
+     * token's role claim, so a demoted admin loses admin rights on the next request. A role grants
+     * {@code ROLE_<name>} and one authority per permission (see {@link AppUser.Role}).
      */
     private JwtAuthenticationConverter jwtAuthenticationConverter(SessionVersions sessions) {
         JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
         converter.setJwtGrantedAuthoritiesConverter(jwt -> {
             String role = TokenVersionValidator.currentRole(jwt, sessions);
-            return role == null ? List.of() : List.of(new SimpleGrantedAuthority("ROLE_" + role));
+            return AppUser.Role.parse(role).map(AppUser.Role::authorities).orElse(List.of());
         });
         return converter;
     }

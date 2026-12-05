@@ -1,5 +1,10 @@
 package com.abhi.dsaledger.jobs;
 
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import com.abhi.dsaledger.user.Permission;
+import com.abhi.dsaledger.audit.SecurityAudit;
+import com.abhi.dsaledger.audit.SecurityEventType;
 import java.util.List;
 import java.util.Map;
 
@@ -19,23 +24,30 @@ import org.springframework.web.bind.annotation.RestController;
 public class JobController {
 
     private final JobQueue queue;
+    private final SecurityAudit audit;
 
-    public JobController(JobQueue queue) {
+    public JobController(JobQueue queue, SecurityAudit audit) {
         this.queue = queue;
+        this.audit = audit;
     }
 
-    /** A job's status and result. Users see their own jobs; admins see all. Others get 404, not 403. */
+    /**
+     * A job's status and result. Users see their own jobs; staff with {@code jobs:read} see all. Others get 404,
+     * not 403. The permission comes from the user's current role, not from the token.
+     */
     @GetMapping("/api/jobs/{id}")
-    public Job get(@PathVariable long id, @AuthenticationPrincipal Jwt jwt) {
+    public Job get(@PathVariable long id, @AuthenticationPrincipal Jwt jwt, Authentication auth) {
         Job job = queue.find(id).orElseThrow(() -> ApiException.notFound("job"));
-        boolean admin = "ADMIN".equals(jwt.getClaimAsString("role"));
-        if (!admin && (job.ownerId() == null || job.ownerId() != CurrentUser.id(jwt))) {
+        boolean seesAll = auth.getAuthorities().stream()
+            .anyMatch(a -> Permission.JOBS_READ.authority().equals(a.getAuthority()));
+        if (!seesAll && (job.ownerId() == null || job.ownerId() != CurrentUser.id(jwt))) {
             throw ApiException.notFound("job");
         }
         return job;
     }
 
     @GetMapping("/api/admin/jobs")
+    @PreAuthorize("hasAuthority('jobs:read')")
     public List<Job> list(@RequestParam(defaultValue = "DEAD") String status,
                           @RequestParam(defaultValue = "50") int limit) {
         String s = status.toUpperCase();
@@ -46,17 +58,20 @@ public class JobController {
     }
 
     @GetMapping("/api/admin/jobs/stats")
+    @PreAuthorize("hasAuthority('jobs:read')")
     public Map<String, Long> stats() {
         return queue.countsByStatus();
     }
 
     /** Puts a DEAD job back in the queue with a fresh set of attempts (after fixing what killed it). */
     @PostMapping("/api/admin/jobs/{id}/retry")
+    @PreAuthorize("hasAuthority('jobs:manage')")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    public Job retry(@PathVariable long id) {
+    public Job retry(@AuthenticationPrincipal Jwt jwt, @PathVariable long id) {
         if (!queue.requeue(id)) {
             throw ApiException.conflict("only DEAD jobs can be retried");
         }
+        audit.recordStaffAction(SecurityEventType.JOB_RETRIED, jwt, Map.of("job", id));
         return queue.find(id).orElseThrow();
     }
 }

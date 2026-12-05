@@ -1,5 +1,6 @@
 package com.abhi.dsaledger.audit;
 
+import org.springframework.security.access.prepost.PreAuthorize;
 import java.util.List;
 
 import com.abhi.dsaledger.auth.CurrentUser;
@@ -29,8 +30,9 @@ public class SecurityEventController {
         return audit.find(CurrentUser.id(jwt), null, limit);
     }
 
-    /** Admin view across accounts, filterable by user and event type. */
+    /** Audit view across accounts (admins), filterable by user and event type. */
     @GetMapping("/api/admin/security-events")
+    @PreAuthorize("hasAuthority('audit:read')")
     public List<SecurityAudit.Event> all(@RequestParam(required = false) Long userId,
                                          @RequestParam(required = false) SecurityEventType type,
                                          @RequestParam(defaultValue = "100") @Min(1) @Max(500) int limit) {

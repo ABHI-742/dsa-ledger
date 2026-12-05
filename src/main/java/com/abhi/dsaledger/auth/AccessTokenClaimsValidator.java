@@ -20,7 +20,8 @@ import org.springframework.security.oauth2.jwt.Jwt;
  */
 public class AccessTokenClaimsValidator implements OAuth2TokenValidator<Jwt> {
 
-    private static final Set<String> ROLES = Set.of("USER", "ADMIN");
+    private static final Set<String> ROLES = java.util.Arrays.stream(com.abhi.dsaledger.user.AppUser.Role.values())
+        .map(Enum::name).collect(java.util.stream.Collectors.toUnmodifiableSet());
     private static final Duration SKEW = Duration.ofSeconds(60);
 
     private final Duration maxLifetime;
