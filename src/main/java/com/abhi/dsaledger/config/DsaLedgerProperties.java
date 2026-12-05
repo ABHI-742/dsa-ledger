@@ -1,6 +1,7 @@
 package com.abhi.dsaledger.config;
 
 import java.time.Duration;
+import java.util.List;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
@@ -73,11 +74,24 @@ public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag r
     }
 
     /**
-     * Per minute, with a burst allowance. Auth and refresh are keyed by client IP, questions by user. Refresh has
-     * its own, larger allowance: every page load refreshes, and a 256-bit token cannot be guessed anyway.
+     * Per minute, with a burst allowance. Auth and refresh are keyed by client IP, questions and other writes by
+     * user. Refresh has its own, larger allowance: every page load refreshes, and a 256-bit token cannot be
+     * guessed anyway. {@code routes} set limits for particular endpoints and are checked first (unless
+     * {@code routesEnabled} is false). See
+     * {@code RateLimitFilter} for the order.
      */
     public record RateLimit(boolean enabled, int authPerMinute, int authBurst, int askPerMinute, int askBurst,
-                            @DefaultValue("60") int refreshPerMinute, @DefaultValue("20") int refreshBurst) {
+                            @DefaultValue("60") int refreshPerMinute, @DefaultValue("20") int refreshBurst,
+                            @DefaultValue("120") int writePerMinute, @DefaultValue("60") int writeBurst,
+                            List<Route> routes, @DefaultValue("true") boolean routesEnabled) {
+
+        /**
+         * One endpoint's limit. {@code method}: an HTTP method or {@code *} (default). {@code path}: a Spring path
+         * pattern such as {@code /api/admin/problems/import} or {@code /api/cohorts/*}. {@code key}: {@code user}
+         * (default; the IP when signed out) or {@code ip}. {@code burst} defaults to {@code perMinute}.
+         */
+        public record Route(String name, String method, String path, String key, int perMinute, int burst) {
+        }
     }
 
     public record Llm(String provider, String baseUrl, String apiKey, String model, int maxTokens, Duration timeout) {

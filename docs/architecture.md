@@ -50,7 +50,7 @@ flowchart LR
 flowchart TB
     subgraph Edge["Network edge"]
         TLS["TLS terminated at the ingress / load balancer"]
-        XFF["Client IP from X-Forwarded-For,<br/>trusted only from private-range proxies"]
+        XFF["Client IP from X-Forwarded-For,<br/>only from TRUSTED_PROXIES (default: loopback)"]
     end
     subgraph Chain["Spring Security filter chain, per request"]
         direction TB
@@ -120,6 +120,8 @@ Endpoints check permissions, never role names. Which role has which permission i
 | A new admin endpoint shipped without a check | Method-level permission check on every staff endpoint, behind the path gate; a test fails if any `/api/admin` method lacks one | `@PreAuthorize`, `RoleBasedAccessIntegrationTest` |
 | Demoted admin keeps rights until token expiry | Authorization uses the role in the database (cached 60 s, bumped on change); a role change also ends the user's access tokens | `TokenVersionValidator`, `UserAdminController` |
 | Cost abuse of the LLM | Questions limited to 30/min per user | `RateLimitFilter` |
+| Flooding writes or costly endpoints | Every write under `/api` limited per user (120/min); problem import, lecture ingest and reindex, and LeetCode sync have tighter route limits | `RateLimitFilter`, `dsaledger.rate-limit.routes` |
+| Faking the client IP to dodge per-IP limits | `X-Forwarded-For` honored only from `TRUSTED_PROXIES` (default loopback); anyone else's header is ignored | Tomcat `RemoteIpValve`, `server.tomcat.remoteip.internal-proxies` |
 | Duplicate writes from client retries | `Idempotency-Key` replays the first response | `IdempotencyFilter` |
 | CSRF | Not applicable: no cookies, bearer tokens only, so CSRF protection is off | `SecurityConfig` |
 | XSS in the web page | All server text is inserted with `textContent`, never `innerHTML`. The refresh token is an httpOnly cookie script cannot read, and the access token lives in memory only | `static/app.js`, `RefreshCookie` |
@@ -191,6 +193,22 @@ Spring Security's `PasswordEncoder` interface hides the algorithm. The bean is a
 - Login goes through `DaoAuthenticationProvider`. For an unknown username it still runs one hash check, so response time does not reveal which usernames exist.
 - Work factors follow the OWASP Password Storage Cheat Sheet: bcrypt cost 12 (startup fails below 10), Argon2id 19 MiB / 2 iterations / 1 lane, PBKDF2-SHA256 600,000 iterations, scrypt N=2^16 r=8 p=2. Raising one later is safe: weaker stored hashes are redone at the next login.
 - A re-hash at login only replaces the hash it verified (`UPDATE ... WHERE password_hash = old`), so it can never undo a password change that happened at the same moment.
+
+### Rate limits
+
+`RateLimitFilter` picks at most one rule per request, first match wins:
+
+| Order | Rule | Applies to | Counted per | Default |
+|---|---|---|---|---|
+| 1 | Routes (`dsaledger.rate-limit.routes`) | a method and path pattern each | user or IP | `problem-import` 5/min, `lecture-ingest` 10/min, `lecture-reindex` 2/min, `leetcode-sync` 4/min |
+| 2 | `auth` | login, register, password reset and change, email change and verification | IP | 10/min |
+| 3 | `refresh` | `POST /api/auth/refresh` | IP | 60/min, burst 20 |
+| 4 | `ask` | `POST /api/lectures/ask` | user | 30/min |
+| 5 | `write` | any other POST, PUT, PATCH or DELETE under `/api` | user (IP when signed out) | 120/min, burst 60 |
+
+- Reads are not limited unless a route says so. A route can name any method, or `*`.
+- A route looks like `{name, method, path, key: user|ip, per-minute, burst}`. Startup fails on a route without a name, a path or a positive limit.
+- **Client IP.** Tomcat replaces the connection address with the `X-Forwarded-For` address only when the connection comes from a proxy matching `TRUSTED_PROXIES`. The default is loopback, which suits Compose, where clients connect directly. Behind an ingress, set it to the ingress controller's addresses and let only the ingress reach the pods; otherwise every client shares the ingress's IP in the per-IP limits.
 
 ### Login backoff
 

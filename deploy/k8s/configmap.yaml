@@ -21,5 +21,9 @@ data:
   SMTP_PORT: "587"
   MAIL_FROM: "DSA Ledger <no-reply@example.com>"
   APP_BASE_URL: https://dsa-ledger.example.com
+  # Addresses of the ingress controller (a regex). Only connections from these may set X-Forwarded-For; set it
+  # to your controller's pod or node range, and let only the ingress reach the pods (NetworkPolicy). Without
+  # it every client would share the ingress's IP in the per-IP limits.
+  TRUSTED_PROXIES: '10\.42\.\d{1,3}\.\d{1,3}'
   # Needs egress to api.pwnedpasswords.com:443; fails open (local rules only) if blocked.
   PASSWORD_BREACH_CHECK: hibp

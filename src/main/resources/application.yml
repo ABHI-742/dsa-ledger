@@ -38,8 +38,14 @@ spring:
 
 server:
   shutdown: graceful
-  # Behind a proxy or ingress, take the client IP from X-Forwarded-For (only from private-range proxies).
+  # Behind a proxy or ingress, take the client IP and scheme from X-Forwarded-For / -Proto, but only when the
+  # connection comes from a trusted proxy. TRUSTED_PROXIES is a regex of proxy addresses; the default trusts
+  # loopback only, so anyone else sending X-Forwarded-For cannot pick their own IP (and dodge per-IP limits).
+  # Behind an ingress, set it to the ingress controller's addresses, e.g. 10\.42\.\d{1,3}\.\d{1,3}
   forward-headers-strategy: native
+  tomcat:
+    remoteip:
+      internal-proxies: ${TRUSTED_PROXIES:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0:0:0:0:0:0:0:1|::1}
 
 management:
   endpoints:
@@ -176,3 +182,24 @@ dsaledger:
     # Refresh has its own bucket so page loads and open tabs do not use up the login allowance.
     refresh-per-minute: 60
     refresh-burst: 20
+    # Every other write under /api (POST, PUT, PATCH, DELETE), per user.
+    write-per-minute: 120
+    write-burst: 60
+    # Per-endpoint limits, checked before everything above (first match wins). key: user (default) or ip.
+    routes:
+      - name: problem-import       # recomputes every score
+        method: POST
+        path: /api/admin/problems/import
+        per-minute: 5
+      - name: lecture-ingest       # queues embedding work
+        method: POST
+        path: /api/admin/lectures
+        per-minute: 10
+      - name: lecture-reindex
+        method: POST
+        path: /api/admin/lectures/reindex
+        per-minute: 2
+      - name: leetcode-sync        # calls leetcode.com
+        method: POST
+        path: /api/me/sync
+        per-minute: 4
