@@ -173,6 +173,10 @@ dsaledger:
     max-attempts: 5
     backoff-base: PT5S
     backoff-max: PT10M
+  # Largest request body accepted (413 above it). Admin endpoints take lecture transcripts and problem imports.
+  request-limits:
+    max-body: ${MAX_REQUEST_BODY:1MB}
+    admin-max-body: ${MAX_ADMIN_REQUEST_BODY:8MB}
   rate-limit:
     enabled: ${RATE_LIMIT_ENABLED:true}
     auth-per-minute: 10

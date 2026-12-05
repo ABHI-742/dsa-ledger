@@ -13,6 +13,7 @@ import java.util.stream.Collectors;
 
 import com.abhi.dsaledger.leaderboard.ScoreService;
 import com.abhi.dsaledger.web.ApiException;
+import com.abhi.dsaledger.web.WebUrl;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -36,7 +37,7 @@ public class ProblemAdminController {
         @NotBlank @Size(max = 120) @Pattern(regexp = "[a-z0-9-]+") String slug,
         @NotBlank @Size(max = 200) String title,
         @NotNull Problem.Difficulty difficulty,
-        @Size(max = 300) String url,
+        @Size(max = 300) @WebUrl String url,
         @NotNull @Size(min = 1, max = 10) List<@NotBlank @Size(max = 40) String> topics) {
     }
 

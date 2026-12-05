@@ -14,6 +14,7 @@ import com.abhi.dsaledger.insights.InsightsCalculator.Solve;
 import com.abhi.dsaledger.problem.ProblemRepository;
 import com.abhi.dsaledger.progress.SolvedProblemRepository;
 import com.abhi.dsaledger.rag.LectureRepository;
+import com.abhi.dsaledger.web.WebUrls;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -76,7 +77,7 @@ public class InsightsController {
             Report report = InsightsCalculator.calculate(catalog, solves, LocalDate.now(clock));
             List<LectureSuggestion> lectureSuggestions = report.weakestTopics().isEmpty() ? List.of()
                 : lectures.findByAnyTopic(report.weakestTopics()).stream().limit(5)
-                    .map(l -> new LectureSuggestion(l.getId(), l.getTitle(), l.getVideoUrl(),
+                    .map(l -> new LectureSuggestion(l.getId(), l.getTitle(), WebUrls.orNull(l.getVideoUrl()),
                         l.getTopics().stream().sorted().collect(Collectors.toList())))
                     .toList();
             return new InsightsView(report, lectureSuggestions, null, null);

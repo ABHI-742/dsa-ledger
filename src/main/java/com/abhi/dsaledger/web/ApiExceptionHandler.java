@@ -1,5 +1,6 @@
 package com.abhi.dsaledger.web;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -9,20 +10,24 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import com.abhi.dsaledger.auth.LoginLockedException;
+import org.springframework.context.MessageSourceResolvable;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.validation.FieldError;
+import org.springframework.validation.method.ParameterValidationResult;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
 /**
@@ -114,6 +119,50 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         pd.setTitle("Validation failed");
         pd.setProperty("errors", errors);
         return handleExceptionInternal(e, pd, headers, HttpStatus.BAD_REQUEST, request);
+    }
+
+    /**
+     * Validation of a list body or a parameter (the problem import), which Spring reports apart from a single
+     * body object: the same format, with the field prefixed by its list index, such as {@code [0].url}.
+     */
+    @Override
+    protected ResponseEntity<Object> handleHandlerMethodValidationException(HandlerMethodValidationException e,
+                                                                            HttpHeaders headers,
+                                                                            HttpStatusCode status,
+                                                                            WebRequest request) {
+        List<Map<String, String>> errors = new ArrayList<>();
+        for (ParameterValidationResult r : e.getParameterValidationResults()) {
+            String prefix = r.getContainerIndex() != null ? "[" + r.getContainerIndex() + "]"
+                : r.getMethodParameter().getParameterName() == null ? "" : r.getMethodParameter().getParameterName();
+            for (MessageSourceResolvable err : r.getResolvableErrors()) {
+                String field = err instanceof FieldError f
+                    ? (prefix.isEmpty() ? f.getField() : prefix + "." + f.getField()) : prefix;
+                errors.add(Map.of("field", field, "message", String.valueOf(err.getDefaultMessage())));
+            }
+        }
+        if (errors.isEmpty()) {
+            return super.handleHandlerMethodValidationException(e, headers, status, request);
+        }
+        errors.sort(Comparator.comparing((Map<String, String> m) -> m.get("field")).thenComparing(m -> m.get("message")));
+        ProblemDetail pd = problem(HttpStatus.BAD_REQUEST, String.join("; ",
+            errors.stream().map(m -> m.get("field") + " " + m.get("message")).toList()));
+        pd.setTitle("Validation failed");
+        pd.setProperty("errors", errors);
+        return handleExceptionInternal(e, pd, headers, HttpStatus.BAD_REQUEST, request);
+    }
+
+    /** A chunked body that ran past {@link RequestSizeFilter}'s limit while Jackson was reading it: 413, not 400. */
+    @Override
+    protected ResponseEntity<Object> handleHttpMessageNotReadable(HttpMessageNotReadableException e,
+                                                                  HttpHeaders headers, HttpStatusCode status,
+                                                                  WebRequest request) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof RequestSizeFilter.TooLargeException tooLarge) {
+                ProblemDetail pd = problem(HttpStatus.PAYLOAD_TOO_LARGE, tooLarge.getMessage());
+                return handleExceptionInternal(e, pd, headers, HttpStatus.PAYLOAD_TOO_LARGE, request);
+            }
+        }
+        return super.handleHttpMessageNotReadable(e, headers, status, request);
     }
 
     /** Every response this class builds, including Spring MVC's defaults, gets the request ID. */

@@ -17,6 +17,7 @@ import com.abhi.dsaledger.jobs.JobQueue;
 import com.abhi.dsaledger.rag.HybridRetriever.Hit;
 import com.abhi.dsaledger.rag.TranscriptChunker.Chunk;
 import com.abhi.dsaledger.web.ApiException;
+import com.abhi.dsaledger.web.WebUrls;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
@@ -264,8 +265,9 @@ public class LectureService {
         return out;
     }
 
+    /** A deep link to the moment in the video; null without a URL, or for one that is not http(s). */
     static String link(String videoUrl, int seconds) {
-        if (videoUrl == null || videoUrl.isBlank()) {
+        if (!WebUrls.isSafe(videoUrl)) {
             return null;
         }
         if (videoUrl.contains("youtube.com/watch") || videoUrl.contains("youtu.be/")) {

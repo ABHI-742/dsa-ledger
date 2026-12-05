@@ -8,10 +8,18 @@ let legacyRefresh = localStorage.getItem('refresh');
 for (const k of ['token', 'refresh', 'user']) localStorage.removeItem(k);
 const $ = (sel) => document.querySelector(sel);
 
+// Only http(s) links reach an href or src; anything else (javascript:, data:, ...) is dropped, so a bad URL
+// from the server can never run script when clicked. The server refuses such URLs too.
+function safeUrl(u) {
+  try { const url = new URL(String(u), location.href); return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null; }
+  catch { return null; }
+}
+
 function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
-    if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+    if (k === 'href' || k === 'src') { const u = safeUrl(v); if (u) e.setAttribute(k, u); }
+    else if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
   }
   for (const c of children) e.append(c instanceof Node ? c : document.createTextNode(c ?? ''));
   return e;
@@ -90,7 +98,7 @@ async function loadProblems() {
         catch (e) { solved.checked = !solved.checked; say(e.message); }
       });
       rows.append(el('tr', {},
-        el('td', {}, p.url ? el('a', { href: p.url, target: '_blank', rel: 'noopener' }, p.title) : p.title),
+        el('td', {}, safeUrl(p.url) ? el('a', { href: p.url, target: '_blank', rel: 'noopener' }, p.title) : p.title),
         el('td', { class: p.difficulty }, p.difficulty),
         el('td', {}, ...p.topics.map((t) => el('span', { class: 'tag' }, t))),
         el('td', {}, solved)));
@@ -186,7 +194,7 @@ $('#ask').addEventListener('submit', async (e) => {
     const a = await api('/api/lectures/ask', { method: 'POST', body: { question: new FormData(e.target).get('question') } });
     out.replaceChildren(el('div', { class: 'card' }, el('p', {}, a.answer), el('p', { class: 'hint' }, `mode: ${a.mode}, provider: ${a.provider}`),
       ...a.sources.map((s) => el('div', {},
-        el('strong', {}, `[S${s.n}] ${s.title} @ `), s.link ? el('a', { href: s.link, target: '_blank', rel: 'noopener' }, s.timestamp) : s.timestamp,
+        el('strong', {}, `[S${s.n}] ${s.title} @ `), safeUrl(s.link) ? el('a', { href: s.link, target: '_blank', rel: 'noopener' }, s.timestamp) : s.timestamp,
         ` (score ${s.score})`, el('blockquote', {}, s.excerpt)))));
   } catch (err) { out.replaceChildren(); say(err.message); }
 });

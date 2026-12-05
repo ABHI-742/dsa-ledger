@@ -58,7 +58,7 @@ flowchart TB
         F2 --> F3["Authorization<br/>path rules, then a permission<br/>check on every staff method"]
     end
     subgraph App["Inside the app"]
-        V["Bean Validation on every request body<br/>password policy on sign-up"]
+        V["Body size limit, then Bean Validation<br/>on every request body; http(s) links only;<br/>password policy on sign-up"]
         O["Ownership checks:<br/>404 for cohorts and jobs you do not own"]
         SQL["Parameterised SQL and JPA only"]
     end
@@ -125,6 +125,8 @@ Endpoints check permissions, never role names. Which role has which permission i
 | Duplicate writes from client retries | `Idempotency-Key` replays the first response | `IdempotencyFilter` |
 | CSRF | Not applicable: no cookies, bearer tokens only, so CSRF protection is off | `SecurityConfig` |
 | XSS in the web page | All server text is inserted with `textContent`, never `innerHTML`. The refresh token is an httpOnly cookie script cannot read, and the access token lives in memory only | `static/app.js`, `RefreshCookie` |
+| Script links (`javascript:`, `data:`) planted in a problem or lecture URL | Only absolute `http(s)` URLs with a host and no user info are accepted; the database refuses other schemes (V12); links read back are filtered again; the web page drops any non-http(s) `href` | `@WebUrl`, `WebUrls`, V12 migration, `safeUrl` in `app.js` |
+| Huge request bodies exhausting memory | Bodies over 1 MB (8 MB under `/api/admin`) get 413: at once when `Content-Length` says so, else as soon as the count passes the limit | `RequestSizeFilter` |
 | CSRF on the refresh cookie | The cookie is `SameSite=Strict`, scoped to `/api/auth`, and used only with the `X-Token-Transport: cookie` header (which needs a CORS preflight this server never grants), a matching `Origin` and no `Sec-Fetch-Site: cross-site` | `RefreshCookie` |
 | Session that never ends | Absolute limit of 30 days from login, copied onto every rotated token; no token outlives it | `RefreshTokenService`, V10 migration |
 

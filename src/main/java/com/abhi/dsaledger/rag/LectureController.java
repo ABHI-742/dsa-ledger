@@ -11,6 +11,8 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 import com.abhi.dsaledger.web.ApiException;
+import com.abhi.dsaledger.web.WebUrl;
+import com.abhi.dsaledger.web.WebUrls;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -33,7 +35,7 @@ public class LectureController {
 
     public record IngestRequest(
         @NotBlank @Size(max = 200) String title,
-        @Size(max = 300) String videoUrl,
+        @Size(max = 300) @WebUrl String videoUrl,
         @NotNull @Size(max = 10) List<@NotBlank @Size(max = 40) String> topics,
         @NotBlank @Size(max = 2_000_000) String transcript) {
     }
@@ -100,7 +102,7 @@ public class LectureController {
     @Transactional(readOnly = true)
     public List<LectureView> list() {
         return lectures.findAll(Sort.by("id")).stream()
-            .map(l -> new LectureView(l.getId(), l.getTitle(), l.getVideoUrl(),
+            .map(l -> new LectureView(l.getId(), l.getTitle(), WebUrls.orNull(l.getVideoUrl()),
                 l.getTopics().stream().sorted().toList(), l.getStatus().name(), l.getEmbeddingModel(),
                 chunks.countForLecture(l.getId()), l.getError(), l.getCreatedAt()))
             .toList();

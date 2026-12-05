@@ -44,5 +44,6 @@ class LectureServiceTest {
         assertThat(LectureService.link("https://youtu.be/abc", 75)).isEqualTo("https://youtu.be/abc?t=75s");
         assertThat(LectureService.link("https://media.example/lec.mp4", 75)).isEqualTo("https://media.example/lec.mp4#t=75");
         assertThat(LectureService.link(null, 75)).isNull();
+        assertThat(LectureService.link("javascript:alert(1)//youtu.be/", 75)).as("never a script link").isNull();
     }
 }
