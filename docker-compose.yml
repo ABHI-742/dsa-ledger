@@ -51,7 +51,10 @@ services:
       DB_PASSWORD: dsaledger
       REDIS_HOST: redis
       # Local-only defaults. Override them in a .env file next to this one.
-      JWT_SECRET: ${JWT_SECRET:-compose-local-secret-change-me-0123456789}
+      # Access tokens are signed with an RSA key (RS256). Locally a temporary one is generated at startup (clients
+      # simply refresh after a restart). To keep one: put the output of "docker run --rm dsa-ledger-app generate-signing-key" in .env as JWT_SIGNING_KEYS
+      JWT_SIGNING_KEYS: ${JWT_SIGNING_KEYS:-}
+      JWT_ALLOW_GENERATED_KEY: ${JWT_ALLOW_GENERATED_KEY:-true}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       # No default: a password everyone can read in this file would be the admin's. Put it in .env (10+ characters,
       # not a common password). The admin is asked to choose a new one at first login.

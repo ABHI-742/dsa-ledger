@@ -14,6 +14,8 @@ data:
   TRACING_SAMPLE_PROBABILITY: "0.1"
   MANAGEMENT_OTLP_TRACING_ENDPOINT: http://otel-collector.observability:4318/v1/traces
   # Account emails (password reset, verification). SMTP_USERNAME / SMTP_PASSWORD come from the Secret.
+  JWT_ISSUER: https://dsa-ledger.example.com
+  JWT_AUDIENCE: dsa-ledger-api
   MAIL_PROVIDER: smtp
   SMTP_HOST: smtp.example.internal
   SMTP_PORT: "587"

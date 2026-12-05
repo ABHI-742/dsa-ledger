@@ -46,14 +46,32 @@ public class CredentialService {
         return finish(userId, version);
     }
 
+    /**
+     * Changes a user's role and raises their token version: their access tokens stop working at once, and the
+     * next refresh (refresh tokens stay valid) issues tokens with the new role. Authorization reads the role from
+     * the database anyway; the version bump makes the change visible past the cache immediately.
+     */
+    @Transactional
+    public void changeRole(long userId, String role) {
+        Integer version = jdbc.queryForObject(
+            "UPDATE app_user SET role = ?, token_version = token_version + 1 WHERE id = ? RETURNING token_version",
+            Integer.class, role, userId);
+        publishAfterCommit(userId, new SessionVersions.UserState(version, role));
+    }
+
     private Ended finish(long userId, int version) {
         int sessions = refreshTokens.revokeAll(userId);
+        String role = jdbc.queryForObject("SELECT role FROM app_user WHERE id = ?", String.class, userId);
+        publishAfterCommit(userId, new SessionVersions.UserState(version, role));
+        return new Ended(version, sessions);
+    }
+
+    private void publishAfterCommit(long userId, SessionVersions.UserState state) {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
-                versions.publish(userId, version);
+                versions.publish(userId, state);
             }
         });
-        return new Ended(version, sessions);
     }
 }

@@ -43,6 +43,8 @@ import org.testcontainers.utility.DockerImageName;
     "dsaledger.password.bcrypt-strength=4", "dsaledger.password.allow-low-cost=true",
     // Never call Have I Been Pwned from tests; BreachedPasswordsTest covers the client against a mock server.
     "dsaledger.password.breach-check=off",
+    // A signing key generated per test context (production loads JWT_SIGNING_KEYS).
+    "dsaledger.jwt.allow-generated-key=true",
     // The suite logs the admin in directly; AdminProtectionIntegrationTest covers the forced change.
     "dsaledger.admin.require-password-change=false"})
 @Import(IntegrationTestBase.CapturedMail.class)

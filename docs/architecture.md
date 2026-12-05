@@ -54,7 +54,7 @@ flowchart TB
     end
     subgraph Chain["Spring Security filter chain, per request"]
         direction TB
-        F1["Bearer token check<br/>HS256 signature, expiry, issuer"] --> F2["Rate limit<br/>GCRA in Redis"]
+        F1["Bearer token check<br/>RS256 signature by kid, type,<br/>issuer, audience, payload, session"] --> F2["Rate limit<br/>GCRA in Redis"]
         F2 --> F3["Authorization rules<br/>public / user / ADMIN"]
     end
     subgraph App["Inside the app"]
@@ -97,11 +97,67 @@ On top of the role rules, resource ownership is checked in code: a cohort's boar
 | Database leak exposing sessions | Only SHA-256 hashes of refresh tokens are stored; passwords are salted bcrypt (cost 12) with an `{id}` prefix | V6 and V7 migrations, `PasswordConfig` |
 | Weak or common passwords | At least 10 characters, at most 72 bytes, not on the blocklist (also after removing digits and symbols around it and undoing swaps like `@`→`a`), not containing the username, not one repeated character | `PasswordPolicy`, `@ValidPassword` |
 | Leaking internals in errors | Every failure, including 401/403 from the security chain, is problem JSON with a fixed message and a `requestId`; stack traces only in logs | `ApiExceptionHandler`, `ProblemSecurityHandlers` |
-| Token forgery | HS256 with a key of at least 32 bytes, checked at startup | `SecurityConfig.jwtKey` |
+| Token forgery | RS256 asymmetric signing keys picked by `kid`; only RS256 accepted (no `none`, no HMAC); header type `at+jwt`; issuer and audience required; payload shape checked | `JwtKeys`, `SecurityConfig.jwtDecoder`, `AccessTokenClaimsValidator` |
+| Another service needing to verify tokens | Public keys at `/.well-known/jwks.json`; the private key never leaves this service | `JwksController` |
+| Demoted admin keeps rights until token expiry | Authorization uses the role in the database (cached 60 s, bumped on change); a role change also ends the user's access tokens | `TokenVersionValidator`, `UserAdminController` |
 | Cost abuse of the LLM | Questions limited to 30/min per user | `RateLimitFilter` |
 | Duplicate writes from client retries | `Idempotency-Key` replays the first response | `IdempotencyFilter` |
 | CSRF | Not applicable: no cookies, bearer tokens only, so CSRF protection is off | `SecurityConfig` |
 | XSS in the web page | All server text is inserted with `textContent`, never `innerHTML` | `static/app.js` |
+
+### Access tokens
+
+Access tokens follow the JWT access-token profile (RFC 9068).
+
+**Header:** `alg: RS256`, `kid` of the signing key, `typ: at+jwt`.
+
+**Payload:**
+
+| Claim | Meaning |
+|---|---|
+| `iss`, `aud` | Issuer and the API it is for (`JWT_ISSUER`, `JWT_AUDIENCE`) |
+| `sub`, `username`, `role` | The user. `role` is informational only (see below) |
+| `sid` | Session (refresh-token family) |
+| `tv` | Token version |
+| `pcr` | Present only when the password must be changed |
+| `jti`, `iat`, `exp` | Unique id and a 15-minute lifetime |
+
+The payload is only encoded, not encrypted, so it carries nothing private: no email and no password data.
+
+Every request runs these checks in order:
+
+1. **Signature** (`SecurityConfig.jwtProcessor`, Nimbus):
+   - The key is chosen by `kid` among the configured keys.
+   - The algorithm must be one those keys use: an unsigned `alg: none` token, or an HS256 token keyed with the public key, is refused.
+   - The header type must be `at+jwt`.
+2. **Time and issuer:** `exp` and `nbf` with 60 s clock skew, and `iss` must match.
+3. **Audience:** `aud` must contain this API.
+4. **Payload shape** (`AccessTokenClaimsValidator`):
+   - `sub` is a numeric id and `role` is a known role.
+   - `sid` is a UUID, `tv` is a number, and `jti` and `username` are present.
+   - The lifetime is no longer than this service issues, and `iat` is not in the future.
+5. **Session and version** (`TokenVersionValidator`): the session must not have been ended, and `tv` must be current. The same lookup returns the user's role from the database, and that role decides authorization. A token that claims `ADMIN` gets nothing extra, and a demoted admin loses admin rights on the next request.
+
+### Signing keys
+
+- `JWT_SIGNING_KEYS` (or `JWT_SIGNING_KEYS_FILE`) is a JWK Set of private RSA keys for RS256. Each key needs a `kid`. `java -jar app.jar generate-signing-key` prints a new 3072-bit key; existing keys of 2048 bits or more are accepted. Startup refuses EC and symmetric keys, public-only keys, keys without a `kid`, RSA keys under 2048 bits and duplicate ids. RS256 was chosen because every JWT library and gateway can verify it.
+- `JWT_ACTIVE_KEY_ID` picks the signing key (default: the first). Every key in the set verifies.
+- **Rotation:**
+  1. Add the new key and deploy.
+  2. Set it as `JWT_ACTIVE_KEY_ID` and deploy.
+  3. After 20 minutes (15-minute tokens plus the 5-minute JWKS cache), remove the old key.
+
+  No user is logged out at any step.
+- `GET /.well-known/jwks.json` serves the public halves, cached for 5 minutes.
+- Without keys the app refuses to start, unless `JWT_ALLOW_GENERATED_KEY=true`. Compose and the tests set that flag; it generates a temporary key that changes on restart. Clients then simply refresh, since refresh tokens are opaque and stored in the database.
+
+### Roles
+
+`PUT /api/admin/users/{id}/role` grants or removes ADMIN.
+
+- The change raises the user's token version, so their current access tokens stop working. Their refresh token stays valid, and the next refresh carries the new role.
+- The last admin cannot be demoted: the check locks the admin rows.
+- Each change is recorded as `ROLE_CHANGED`, including who made it.
 
 ### Password storage
 
@@ -132,11 +188,11 @@ The per-IP rate limit stops one client from guessing quickly. `LoginThrottle` st
 2. The new password must pass the policy and differ from the current one.
 3. One short transaction stores the new hash, raises `app_user.token_version`, revokes every refresh token of the user and starts one new session, which is returned.
 
-Access tokens carry the version they were issued under (the `tv` claim). `TokenVersionValidator` runs inside JWT decoding on every request and refuses a token whose version is lower than the user's current one. The current version is cached in Redis for 60 s, and the cache only ever moves up (a Lua compare-and-set), so a slow reader cannot put an old version back. Tokens issued before versions existed have no claim and count as version 0.
+Access tokens carry the version they were issued under (the `tv` claim). `TokenVersionValidator` runs inside JWT decoding on every request and refuses a token whose version is lower than the user's current one. The current version is cached in Redis for 60 s, and the cache only ever moves up (a Lua compare-and-set), so a slow reader cannot put an old version back. Every token must carry the claim.
 | Holding another site's credentials | LeetCode is read by public username only, no session cookie | `LeetCodeGraphQlClient` |
 | Container breakout | Non-root user 10001, read-only root filesystem, all capabilities dropped, restricted Pod Security | `Dockerfile`, `deploy/k8s` |
 
-Known gaps are listed in the README's Limitations: the JWT key is symmetric (one shared secret for all replicas), the web page keeps tokens in `localStorage`, and the metrics endpoint is unauthenticated, so it must sit on a private network.
+Known gaps are listed in the README's Limitations: the web page keeps tokens in `localStorage`, and the metrics endpoint is unauthenticated, so it must sit on a private network.
 
 
 ### Sessions
@@ -222,7 +278,7 @@ sequenceDiagram
         alt wrong user or password
             A-->>C: 401 "invalid username or password"
         else ok
-            A->>T: issue JWT (sub=userId, role, exp=15 min)
+            A->>T: issue JWT (RS256, kid, sub, sid, tv, exp=15 min)
             A->>RT: new family, random 256-bit token
             RT->>DB: INSERT hash(token), family, expires in 14 days
             opt hash uses an old algorithm or cost
@@ -464,7 +520,7 @@ flowchart TB
             P2["Pod"]
         end
         CM["ConfigMap: endpoints, providers"] -.-> DEP
-        SEC["Secret: DB password, JWT key, API keys"] -.-> DEP
+        SEC["Secret: DB password, JWT signing keys, API keys"] -.-> DEP
     end
     P1 & P2 --> MPG[("Managed PostgreSQL + pgvector")]
     P1 & P2 --> MR[("Managed Redis")]

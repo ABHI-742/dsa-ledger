@@ -6,7 +6,6 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
 
@@ -14,11 +13,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
-import org.springframework.security.oauth2.jwt.JwsHeader;
-import org.springframework.security.oauth2.jwt.JwtClaimsSet;
-import org.springframework.security.oauth2.jwt.JwtEncoder;
-import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
 
 /** Changing the password needs the current one, follows the policy, and ends every session of the account. */
 class PasswordChangeIntegrationTest extends IntegrationTestBase {
@@ -28,9 +22,6 @@ class PasswordChangeIntegrationTest extends IntegrationTestBase {
 
     @Autowired
     JdbcTemplate jdbc;
-
-    @Autowired
-    JwtEncoder jwtEncoder;
 
     private JsonNode loginBody(String user, String password) throws Exception {
         return body(mvc.perform(jsonBody(post("/api/auth/login"), Map.of("username", user, "password", password)))
@@ -100,20 +91,5 @@ class PasswordChangeIntegrationTest extends IntegrationTestBase {
             change(token, "guess-number-" + i, NEW_PW, 400);
         }
         change(token, PW, NEW_PW, 429);
-    }
-
-    @Test
-    void tokensIssuedBeforeVersionsExistedStillWorkUntilTheFirstChange() throws Exception {
-        String token = newUser("legacy-tv");
-        long id = jdbc.queryForObject("SELECT id FROM app_user WHERE username = ?", Long.class, usernameOf(token));
-        Instant now = Instant.now();
-        JwtClaimsSet claims = JwtClaimsSet.builder().issuer("dsa-ledger").subject(String.valueOf(id))
-            .issuedAt(now).expiresAt(now.plusSeconds(300)).claim("username", usernameOf(token)).claim("role", "USER")
-            .build(); // no "tv" claim
-        String legacy = jwtEncoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims))
-            .getTokenValue();
-        mvc.perform(auth(get("/api/me"), legacy)).andExpect(status().isOk());
-        change(token, PW, NEW_PW, 200);
-        mvc.perform(auth(get("/api/me"), legacy)).andExpect(status().isUnauthorized());
     }
 }

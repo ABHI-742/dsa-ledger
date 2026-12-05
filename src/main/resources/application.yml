@@ -70,8 +70,17 @@ logging:
 
 dsaledger:
   jwt:
-    # 32+ bytes. The default is for local runs only; Compose and real deployments set JWT_SECRET.
-    secret: ${JWT_SECRET:local-dev-secret-change-me-0123456789abcdef}
+    # Written into every access token and required on every request.
+    issuer: ${JWT_ISSUER:dsa-ledger}
+    audience: ${JWT_AUDIENCE:dsa-ledger-api}
+    # A JWK Set (JSON) of private RSA signing keys (RS256, 2048+ bits; new keys are 3072), each with a kid.
+    # Generate one with: java -jar app.jar generate-signing-key   (or: docker run --rm <image> generate-signing-key)
+    signing-keys: ${JWT_SIGNING_KEYS:}
+    signing-keys-file: ${JWT_SIGNING_KEYS_FILE:}
+    # Which key signs new tokens (default: the first). Every key in the set verifies, for rotation.
+    active-key-id: ${JWT_ACTIVE_KEY_ID:}
+    # Local runs only: without keys, generate a temporary one (changes on restart, differs per replica).
+    allow-generated-key: ${JWT_ALLOW_GENERATED_KEY:false}
     # Short-lived access tokens; clients renew them with the rotating refresh token.
     ttl: ${JWT_TTL:PT15M}
     refresh-ttl: ${JWT_REFRESH_TTL:P14D}

@@ -14,7 +14,7 @@ The idea comes from [Aryan1591/AlgoVerse](https://github.com/Aryan1591/AlgoVerse
 - **Leaderboards.** Easy 1, Medium 3, Hard 5 points per solve. Ties share a rank (1, 2, 2, 4) and are ordered by who got there first. The global board and "my rank" come from a Redis sorted set. Cohort boards (joined with an 8-character code, visible to members only) come from SQL.
 - **Insights.** Per learner: solved counts, coverage per topic, the three weakest topics, streaks, five suggested next problems from the weak topics, and lectures tagged with them. With an LLM configured, `?narrative=true` adds a short coaching paragraph.
 - **Lecture Q&A (hybrid RAG).** Admins add a lecture from a WebVTT, SRT or plain-text transcript; the call returns 202 and a job indexes it. Transcripts are parsed into timed cues, chunked with overlap, embedded with all-MiniLM-L6-v2 running in-process on ONNX Runtime, and stored in pgvector and a Postgres full-text index. A question runs both searches and fuses the rankings with Reciprocal Rank Fusion. With an LLM the answer cites sources as `[S1]`; without one, the closest sentences are quoted. Every source carries its timestamp and a deep link (`&t=75s` for YouTube).
-- **Auth.** 15-minute JWT access tokens and rotating refresh tokens with reuse detection; logout ends a session. Login, register and refresh are rate limited per IP, lecture questions per user (429 with `Retry-After`).
+- **Auth.** 15-minute RS256 JWT access tokens (key rotation by `kid`, public keys at `/.well-known/jwks.json`, issuer, audience and payload checked) and rotating refresh tokens with reuse detection; logout ends a session. Login, register and refresh are rate limited per IP, lecture questions per user (429 with `Retry-After`).
 - **Idempotency keys.** Any authenticated POST accepts `Idempotency-Key`. A retried request gets the first response back instead of creating a second cohort or lecture.
 - **Ops.** Liveness and readiness probes; Prometheus metrics (HTTP plus `dsaledger_*` counters, timers and gauges for jobs, sync, RAG, leaderboard fallbacks, rate limiting and the circuit breaker); OpenTelemetry traces over OTLP (Jaeger in Compose); request IDs in headers, logs and error bodies; RFC 9457 problem-detail errors; Kubernetes manifests; k6 load-test scripts.
 - **Web page.** A dependency-free HTML/JS page at `/` covers the features above. OpenAPI docs are at `/swagger-ui.html`.
@@ -81,7 +81,7 @@ MiniLM clearly beats the lexical embedder, most of all on paraphrased questions 
 
 ## Tests
 
-`./mvnw verify` runs 137 tests in 31 classes, in 48 s on the machine below, including starting the PostgreSQL and Redis containers.
+`./mvnw verify` runs 147 tests in 33 classes, in 52 s on the machine below, including starting the PostgreSQL and Redis containers.
 
 - **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); Reciprocal Rank Fusion; the hashing embedder; insights rules; extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the circuit breaker (opens on outages, not on unknown users, fails fast when open). LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses; no real external API is called.
 - **Integration (Testcontainers: `pgvector/pgvector:pg16`, `redis:7-alpine`),** with the real Flyway migrations and seed:
@@ -169,6 +169,10 @@ All optional environment variables:
 | `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | | Model and key are required when a provider is set |
 | `LEETCODE_SYNC_ENABLED` | `false` (default), `true` | Queues a sync for every linked user every 6 h |
 | `JOBS_ENABLED`, `JOBS_CONCURRENCY` | `true`, `4` | Job worker on or off (for an API-only replica), and jobs per replica |
+| `JWT_SIGNING_KEYS` or `JWT_SIGNING_KEYS_FILE` | unset | JWK Set of private RSA signing keys (RS256, 2048 bits or more, each with a `kid`); `java -jar app.jar generate-signing-key` prints one |
+| `JWT_ACTIVE_KEY_ID` | first key | Key that signs new tokens; the others still verify (rotation) |
+| `JWT_ALLOW_GENERATED_KEY` | `false` | Local runs only: without keys, generate a temporary one (Compose sets `true`) |
+| `JWT_ISSUER`, `JWT_AUDIENCE` | `dsa-ledger`, `dsa-ledger-api` | Written into tokens and required on every request |
 | `JWT_TTL`, `JWT_REFRESH_TTL` | `PT15M`, `P14D` | Token lifetimes |
 | `PASSWORD_ENCODER`, `PASSWORD_BCRYPT_STRENGTH` | `bcrypt`, `12` | Algorithm for new password hashes (`bcrypt`, `argon2`, `pbkdf2`, `scrypt`) and bcrypt cost; old hashes are upgraded at the next login |
 | `PASSWORD_BLOCKLIST` | `classpath:common-passwords.txt` | Refused passwords, one per line; point it at a larger list with `file:/path` |
@@ -199,6 +203,8 @@ For example: `LLM_PROVIDER=anthropic LLM_MODEL=claude-haiku-5-5 LLM_API_KEY=... 
 | `GET /api/me/sessions`, `DELETE /api/me/sessions/{id}`, `DELETE /api/me/sessions[?all=true]` | user | List sessions; end one; end all others, or all including this one |
 | `GET /api/me/security-events` | user | My account activity (logins, password and session changes) |
 | `GET /api/admin/security-events?userId=&type=` | admin | Security audit log |
+| `PUT /api/admin/users/{id}/role` | admin | Grant or remove ADMIN (takes effect on the next request; the last admin stays) |
+| `GET /.well-known/jwks.json` | anyone | Public keys for verifying access tokens |
 | `POST/DELETE /api/me/solved/{slug}` | user | Mark or unmark |
 | `PUT /api/me/leetcode`, `POST /api/me/sync` | user | Link LeetCode, queue a sync (202) |
 | `GET /api/jobs/{id}` | owner or admin | Job status and result |
@@ -220,7 +226,7 @@ Java 21 (virtual threads), Spring Boot 3.4 (Web, Data JPA, JDBC, Security with t
 - **Retrieval quality is measured on a small corpus** (6 lectures, 33 questions); see the evaluation for what it can and cannot show. Extractive answers are quoted sentences, not explanations. The remote LLM and embedding clients are covered only by tests against canned replies.
 - **Lectures added before transcripts were stored** (the first release) cannot be re-indexed with a new model. Until they are uploaded again they are found through full-text search only, since vector search compares only chunks embedded with the current model.
 - **Security gaps:**
-  - The JWT key is a shared symmetric secret; asymmetric keys (RS256/EdDSA with a JWKS endpoint) would let other services verify tokens without being able to mint them.
+  - Signing keys sit in an environment variable or file, not in a KMS or HSM, so anyone who can read the pod's secrets can mint tokens. Key rotation is manual (three deploys).
   - There is no multi-factor login. Password reset depends on email, so an attacker who controls the user's mailbox can reset the password; the user gets a notice at that address, and the audit log records it.
   - The breached-password check needs outbound HTTPS to api.pwnedpasswords.com. Without it, sign-ups fall back to the local rules and a metric counts the misses.
   - The web page keeps tokens in `localStorage`, which an XSS bug could read; an httpOnly cookie would need CSRF protection in return.

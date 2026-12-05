@@ -9,7 +9,13 @@ public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag r
                                   Jobs jobs, RateLimit rateLimit, Password password,
                                   LoginProtection loginProtection, Account account, Mail mail, Audit audit) {
 
-    public record Jwt(String secret, Duration ttl, Duration refreshTtl) {
+    /**
+     * Access tokens: signed with an asymmetric key from {@code signingKeys} (a JWK Set as JSON) or
+     * {@code signingKeysFile}; {@code activeKeyId} picks the signing key (default: the first). Tokens carry and
+     * must match {@code issuer} and {@code audience}. See {@link JwtKeys}.
+     */
+    public record Jwt(String issuer, String audience, String signingKeys, String signingKeysFile, String activeKeyId,
+                      boolean allowGeneratedKey, Duration ttl, Duration refreshTtl) {
     }
 
     /**

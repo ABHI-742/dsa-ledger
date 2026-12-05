@@ -1,15 +1,22 @@
 package com.abhi.dsaledger.config;
 
+import com.abhi.dsaledger.auth.AccessTokenClaimsValidator;
+import com.abhi.dsaledger.auth.TokenService;
+import com.nimbusds.jose.JOSEObjectType;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
+import com.nimbusds.jose.proc.DefaultJOSEObjectTypeVerifier;
+import com.nimbusds.jose.proc.JWSVerificationKeySelector;
+import com.nimbusds.jose.proc.SecurityContext;
+import com.nimbusds.jwt.proc.DefaultJWTProcessor;
+import org.springframework.security.oauth2.jwt.JwtClaimNames;
+import org.springframework.security.oauth2.jwt.JwtClaimValidator;
 import com.abhi.dsaledger.auth.PasswordChangeRequiredFilter;
 import com.abhi.dsaledger.auth.SessionVersions;
 import com.abhi.dsaledger.auth.TokenVersionValidator;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 
-import javax.crypto.SecretKey;
-import javax.crypto.spec.SecretKeySpec;
 
-import com.nimbusds.jose.jwk.source.ImmutableSecret;
 import com.abhi.dsaledger.ratelimit.RateLimitFilter;
 import com.abhi.dsaledger.web.ProblemSecurityHandlers;
 import com.abhi.dsaledger.ratelimit.RateLimiter;
@@ -20,7 +27,6 @@ import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
-import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
 import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
@@ -36,7 +42,8 @@ public class SecurityConfig {
 
     @Bean
     SecurityFilterChain securityFilterChain(HttpSecurity http, RateLimiter limiter, ObjectMapper json,
-                                            DsaLedgerProperties props, ProblemSecurityHandlers problems)
+                                            DsaLedgerProperties props, ProblemSecurityHandlers problems,
+                                            SessionVersions sessions)
         throws Exception {
         if (props.rateLimit().enabled()) {
             http.addFilterAfter(new RateLimitFilter(limiter, json, props.rateLimit()),
@@ -50,6 +57,7 @@ public class SecurityConfig {
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers("/", "/index.html", "/app.js", "/style.css", "/favicon.ico").permitAll()
                 .requestMatchers("/actuator/health/**", "/actuator/info", "/actuator/prometheus").permitAll()
+                .requestMatchers(HttpMethod.GET, "/.well-known/jwks.json").permitAll()
                 .requestMatchers("/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html").permitAll()
                 .requestMatchers("/api/auth/**").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/problems/**", "/api/topics", "/api/leaderboard",
@@ -59,42 +67,59 @@ public class SecurityConfig {
             .exceptionHandling(e -> e.authenticationEntryPoint(problems.entryPoint())
                 .accessDeniedHandler(problems.accessDeniedHandler()))
             .oauth2ResourceServer(o -> o
-                .jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter()))
+                .jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter(sessions)))
                 .authenticationEntryPoint(problems.entryPoint())
                 .accessDeniedHandler(problems.accessDeniedHandler()));
         return http.build();
     }
 
-    /** Maps the single "role" claim the token service writes to a Spring authority. */
-    private JwtAuthenticationConverter jwtAuthenticationConverter() {
+    /**
+     * Authorities come from the user's role in the database (read while validating the token), not from the
+     * token's role claim, so a demoted admin loses admin rights on the next request.
+     */
+    private JwtAuthenticationConverter jwtAuthenticationConverter(SessionVersions sessions) {
         JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
         converter.setJwtGrantedAuthoritiesConverter(jwt -> {
-            String role = jwt.getClaimAsString("role");
+            String role = TokenVersionValidator.currentRole(jwt, sessions);
             return role == null ? List.of() : List.of(new SimpleGrantedAuthority("ROLE_" + role));
         });
         return converter;
     }
 
     @Bean
-    SecretKey jwtKey(DsaLedgerProperties props) {
-        byte[] bytes = props.jwt().secret().getBytes(StandardCharsets.UTF_8);
-        if (bytes.length < 32) {
-            throw new IllegalStateException("dsaledger.jwt.secret must be at least 32 bytes for HS256");
-        }
-        return new SecretKeySpec(bytes, "HmacSHA256");
+    JwtKeys jwtKeys(DsaLedgerProperties props) {
+        return JwtKeys.load(props.jwt());
+    }
+
+    /** Signs with the active key only, so the encoder never has to choose. */
+    @Bean
+    JwtEncoder jwtEncoder(JwtKeys keys) {
+        return new NimbusJwtEncoder(new ImmutableJWKSet<>(new JWKSet(keys.active())));
     }
 
     @Bean
-    JwtEncoder jwtEncoder(SecretKey jwtKey) {
-        return new NimbusJwtEncoder(new ImmutableSecret<>(jwtKey));
-    }
-
-    @Bean
-    JwtDecoder jwtDecoder(SecretKey jwtKey, SessionVersions versions) {
-        NimbusJwtDecoder decoder = NimbusJwtDecoder.withSecretKey(jwtKey).macAlgorithm(MacAlgorithm.HS256).build();
-        // Signature and expiry, then: refuse tokens issued before the user's last password change.
-        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(JwtValidators.createDefault(),
+    JwtDecoder jwtDecoder(JwtKeys keys, DsaLedgerProperties props, SessionVersions versions) {
+        NimbusJwtDecoder decoder = new NimbusJwtDecoder(jwtProcessor(keys));
+        String audience = props.jwt().audience();
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
+            JwtValidators.createDefaultWithIssuer(props.jwt().issuer()), // exp, nbf (60 s skew) and iss
+            new JwtClaimValidator<List<String>>(JwtClaimNames.AUD, aud -> aud != null && aud.contains(audience)),
+            new AccessTokenClaimsValidator(props.jwt().ttl()),
             new TokenVersionValidator(versions)));
         return decoder;
+    }
+
+    /**
+     * Signature checking: the key is picked by the token's {@code kid} among the configured keys, the algorithm
+     * must be one those keys use (so {@code alg: none} and HMAC-with-the-public-key tricks fail), and the header
+     * type must be {@code at+jwt}. Claims are left to the Spring validators above.
+     */
+    public static DefaultJWTProcessor<SecurityContext> jwtProcessor(JwtKeys keys) {
+        DefaultJWTProcessor<SecurityContext> processor = new DefaultJWTProcessor<>();
+        processor.setJWSKeySelector(new JWSVerificationKeySelector<>(keys.algorithms(),
+            new ImmutableJWKSet<>(keys.publicSet())));
+        processor.setJWSTypeVerifier(new DefaultJOSEObjectTypeVerifier<>(new JOSEObjectType(TokenService.TOKEN_TYPE)));
+        processor.setJWTClaimsSetVerifier((claims, context) -> { });
+        return processor;
     }
 }

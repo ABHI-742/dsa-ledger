@@ -17,5 +17,6 @@ public enum SecurityEventType {
     PASSWORD_RESET_REJECTED,
     EMAIL_CHANGED,
     EMAIL_VERIFIED,
-    ADMIN_CREATED
+    ADMIN_CREATED,
+    ROLE_CHANGED
 }
