@@ -17,7 +17,7 @@ public class AppUser {
 
     public enum Role { USER, ADMIN }
 
-    public enum SyncStatus { NEVER, RUNNING, OK, FAILED }
+    public enum SyncStatus { NEVER, QUEUED, RUNNING, OK, FAILED }
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -70,6 +70,16 @@ public class AppUser {
 
     public void setLeetcodeUsername(String leetcodeUsername) {
         this.leetcodeUsername = leetcodeUsername;
+    }
+
+    public void markSyncQueued() {
+        this.syncStatus = SyncStatus.QUEUED;
+    }
+
+    /** A try failed for a temporary reason and another is scheduled: back to QUEUED, with the reason shown. */
+    public void markSyncRetrying(String error) {
+        this.syncStatus = SyncStatus.QUEUED;
+        this.syncError = error == null ? null : error.substring(0, Math.min(error.length(), 300));
     }
 
     public void markSyncRunning() {

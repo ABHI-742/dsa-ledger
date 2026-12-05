@@ -12,6 +12,10 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
+import com.abhi.dsaledger.jobs.Job;
+import com.abhi.dsaledger.rag.LectureService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -25,6 +29,12 @@ class LectureRagIntegrationTest extends IntegrationTestBase {
     private long graphsId;
     private String user;
 
+    @Autowired
+    JdbcTemplate jdbc;
+
+    @Autowired
+    LectureService lectureService;
+
     @BeforeAll
     void ingest() throws Exception {
         String admin = adminToken();
@@ -36,17 +46,29 @@ class LectureRagIntegrationTest extends IntegrationTestBase {
             "transcript", Files.readString(Path.of("samples", "binary-search.vtt")));
         mvc.perform(jsonBody(auth(post("/api/admin/lectures"), user), bs)).andExpect(status().isForbidden());
         JsonNode r1 = body(mvc.perform(jsonBody(auth(post("/api/admin/lectures"), admin), bs))
-            .andExpect(status().isCreated()));
+            .andExpect(status().isAccepted()));
         binarySearchId = r1.get("lectureId").asLong();
-        assertThat(r1.get("cues").asInt()).isEqualTo(11);
-        assertThat(r1.get("chunks").asInt()).isGreaterThan(1);
-        assertThat(r1.get("embedding").asText()).isEqualTo("hashing");
+        assertThat(r1.get("status").asText()).isEqualTo("PROCESSING");
+        mvc.perform(get("/api/lectures"))
+            .andExpect(jsonPath("$[?(@.id==" + binarySearchId + ")].status").value("PROCESSING"))
+            .andExpect(jsonPath("$[?(@.id==" + binarySearchId + ")].chunks").value(0));
+
+        Job job = awaitJob(r1.get("jobId").asLong());
+        assertThat(job.status()).isEqualTo("DONE");
+        assertThat(job.attempts()).isEqualTo(1);
+        assertThat(job.result().get("cues").asInt()).isEqualTo(11);
+        assertThat(job.result().get("chunks").asInt()).isGreaterThan(1);
+        assertThat(job.result().get("embedding").asText()).isEqualTo("hashing");
+        mvc.perform(get("/api/lectures"))
+            .andExpect(jsonPath("$[?(@.id==" + binarySearchId + ")].status").value("READY"))
+            .andExpect(jsonPath("$[?(@.id==" + binarySearchId + ")].embeddingModel").value("hashing"));
 
         JsonNode r2 = body(mvc.perform(jsonBody(auth(post("/api/admin/lectures"), admin), Map.of(
             "title", "Graph traversal", "topics", List.of("graph", "bfs", "dfs"),
             "transcript", Files.readString(Path.of("samples", "graph-traversal.srt")))))
-            .andExpect(status().isCreated()));
+            .andExpect(status().isAccepted()));
         graphsId = r2.get("lectureId").asLong();
+        awaitJob(r2.get("jobId").asLong());
     }
 
     @Test
@@ -102,6 +124,57 @@ class LectureRagIntegrationTest extends IntegrationTestBase {
         assertThat(insights.get("report").get("weakestTopics").toString()).contains("binary-search");
         assertThat(insights.get("lectures").toString()).contains("Binary search in depth")
             .doesNotContain("Graph traversal");
+    }
+
+    @Test
+    void emptyTranscriptIsRejectedBeforeAnyJobIsQueued() throws Exception {
+        mvc.perform(jsonBody(auth(post("/api/admin/lectures"), adminToken()), Map.of(
+                "title", "Empty", "topics", List.of(), "transcript", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n\n")))
+            .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void reindexRebuildsStaleLecturesAndSkipsOnesWithoutATranscript() throws Exception {
+        String admin = adminToken();
+        JsonNode r = body(mvc.perform(jsonBody(auth(post("/api/admin/lectures"), admin), Map.of(
+            "title", "Heaps", "topics", List.of("heap"),
+            "transcript", Files.readString(Path.of("samples", "heaps.srt"))))));
+        long stale = r.get("lectureId").asLong();
+        awaitJob(r.get("jobId").asLong());
+        jdbc.update("UPDATE lecture SET embedding_model = 'some-older-model' WHERE id = ?", stale);
+        // A lecture from before transcripts were stored: it has a model but nothing to rebuild from.
+        Long legacy = jdbc.queryForObject("INSERT INTO lecture (title, status, embedding_model) "
+            + "VALUES ('Legacy', 'READY', 'some-older-model') RETURNING id", Long.class);
+
+        JsonNode re = body(mvc.perform(auth(post("/api/admin/lectures/reindex"), admin)).andExpect(status().isAccepted()));
+        assertThat(re.get("embeddingModel").asText()).isEqualTo("hashing");
+        assertThat(re.get("queued").toString()).contains(String.valueOf(stale))
+            .doesNotContain(String.valueOf(binarySearchId)).doesNotContain(String.valueOf(graphsId));
+        assertThat(re.get("skippedNoTranscript").toString()).contains(String.valueOf(legacy));
+
+        jobWorker.runDueNow();
+        mvc.perform(get("/api/lectures"))
+            .andExpect(jsonPath("$[?(@.id==" + stale + ")].embeddingModel").value("hashing"))
+            .andExpect(jsonPath("$[?(@.id==" + legacy + ")].status").value("READY"));
+
+        // If a later re-index is given up on, the lecture keeps serving its existing chunks.
+        lectureService.markFailed(stale, "embedding API down");
+        mvc.perform(get("/api/lectures"))
+            .andExpect(jsonPath("$[?(@.id==" + stale + ")].status").value("READY"))
+            .andExpect(jsonPath("$[?(@.id==" + stale + ")].error").value("embedding API down"));
+        jdbc.update("DELETE FROM lecture WHERE id IN (?, ?)", stale, legacy);
+    }
+
+    @Test
+    void indexJobForADeletedLectureDiesWithoutRetrying() throws Exception {
+        String admin = adminToken();
+        JsonNode r = body(mvc.perform(jsonBody(auth(post("/api/admin/lectures"), admin), Map.of(
+            "title", "Gone", "topics", List.of(), "transcript", "[0:05] short lived words"))));
+        mvc.perform(auth(delete("/api/admin/lectures/" + r.get("lectureId").asLong()), admin))
+            .andExpect(status().isNoContent());
+        Job job = awaitJob(r.get("jobId").asLong());
+        assertThat(job.status()).isEqualTo("DEAD");
+        assertThat(job.attempts()).isEqualTo(1);
     }
 
     @Test

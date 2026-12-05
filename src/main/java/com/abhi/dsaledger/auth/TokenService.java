@@ -22,6 +22,10 @@ public class TokenService {
         this.props = props;
     }
 
+    public long ttlSeconds() {
+        return props.jwt().ttl().toSeconds();
+    }
+
     public String issue(AppUser user) {
         Instant now = Instant.now();
         JwtClaimsSet claims = JwtClaimsSet.builder()

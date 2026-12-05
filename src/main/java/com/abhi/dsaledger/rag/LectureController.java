@@ -38,8 +38,8 @@ public class LectureController {
         @Min(1) @Max(10) Integer topK) {
     }
 
-    public record LectureView(long id, String title, String videoUrl, List<String> topics, int chunks,
-                              Instant createdAt) {
+    public record LectureView(long id, String title, String videoUrl, List<String> topics, String status,
+                              String embeddingModel, int chunks, String error, Instant createdAt) {
     }
 
     private final LectureService service;
@@ -52,12 +52,22 @@ public class LectureController {
         this.chunks = chunks;
     }
 
-    /** Admin: add a lecture from its WebVTT / SRT / plain-text transcript. */
+    /**
+     * Admin: add a lecture from its WebVTT / SRT / plain-text transcript. Returns 202 at once; a background
+     * job embeds it, and GET /api/jobs/{jobId} or the lecture's status shows when it is READY.
+     */
     @PostMapping("/api/admin/lectures")
-    @ResponseStatus(HttpStatus.CREATED)
-    public LectureService.Ingested ingest(@Valid @RequestBody IngestRequest req) {
-        return service.ingest(req.title().trim(), req.videoUrl(),
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public LectureService.Submitted ingest(@Valid @RequestBody IngestRequest req) {
+        return service.submit(req.title().trim(), req.videoUrl(),
             req.topics().stream().map(t -> t.trim().toLowerCase()).collect(Collectors.toSet()), req.transcript());
+    }
+
+    /** Admin: re-embed every lecture indexed with a different model than the current one. */
+    @PostMapping("/api/admin/lectures/reindex")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public LectureService.Reindex reindex() {
+        return service.reindexStale();
     }
 
     @DeleteMapping("/api/admin/lectures/{id}")
@@ -74,7 +84,8 @@ public class LectureController {
     public List<LectureView> list() {
         return lectures.findAll(Sort.by("id")).stream()
             .map(l -> new LectureView(l.getId(), l.getTitle(), l.getVideoUrl(),
-                l.getTopics().stream().sorted().toList(), chunks.countForLecture(l.getId()), l.getCreatedAt()))
+                l.getTopics().stream().sorted().toList(), l.getStatus().name(), l.getEmbeddingModel(),
+                chunks.countForLecture(l.getId()), l.getError(), l.getCreatedAt()))
             .toList();
     }
 

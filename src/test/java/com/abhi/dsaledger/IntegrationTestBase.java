@@ -6,6 +6,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.util.Map;
 import java.util.UUID;
 
+import com.abhi.dsaledger.jobs.Job;
+import com.abhi.dsaledger.jobs.JobQueue;
+import com.abhi.dsaledger.jobs.JobWorker;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,14 +21,19 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
 /**
- * Real PostgreSQL with pgvector in Docker, shared by every integration test class (started once per JVM).
+ * Real PostgreSQL with pgvector and Redis in Docker, shared by every integration test class (started once per JVM).
  * Flyway runs the real migrations, including the seed catalog.
  */
-@SpringBootTest
+// Every test registers users from 127.0.0.1, so limits are lifted here (not in @DynamicPropertySource,
+// which would outrank RateLimitIntegrationTest's own @TestPropertySource).
+@SpringBootTest(properties = {
+    "dsaledger.rate-limit.auth-per-minute=100000", "dsaledger.rate-limit.auth-burst=100000",
+    "dsaledger.rate-limit.ask-per-minute=100000", "dsaledger.rate-limit.ask-burst=100000"})
 @AutoConfigureMockMvc
 @AutoConfigureObservability // tests turn metrics export off by default; /actuator/prometheus is part of the contract
 public abstract class IntegrationTestBase {
@@ -33,8 +41,13 @@ public abstract class IntegrationTestBase {
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>(
         DockerImageName.parse("pgvector/pgvector:pg16").asCompatibleSubstituteFor("postgres"));
 
+    @SuppressWarnings("resource")
+    static final GenericContainer<?> REDIS = new GenericContainer<>(DockerImageName.parse("redis:7-alpine"))
+        .withExposedPorts(6379);
+
     static {
         POSTGRES.start();
+        REDIS.start();
     }
 
     protected static final String ADMIN = "admin";
@@ -45,8 +58,38 @@ public abstract class IntegrationTestBase {
         r.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         r.add("spring.datasource.username", POSTGRES::getUsername);
         r.add("spring.datasource.password", POSTGRES::getPassword);
+        r.add("spring.data.redis.host", REDIS::getHost);
+        r.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
         r.add("dsaledger.admin.username", () -> ADMIN);
         r.add("dsaledger.admin.password", () -> ADMIN_PASSWORD);
+        // The general suite uses the model-free embedder; tests that need MiniLM opt in on their own.
+        r.add("dsaledger.embedding.provider", () -> "hashing");
+        // No background poller: each Spring test context has its own worker, and several contexts share this
+        // database, so a poller in one could take another's jobs. Tests run their jobs with awaitJob instead.
+        r.add("dsaledger.jobs.enabled", () -> "false");
+        r.add("dsaledger.jobs.max-attempts", () -> "3");
+        r.add("dsaledger.jobs.backoff-base", () -> "PT0.05S");
+        r.add("dsaledger.jobs.backoff-max", () -> "PT0.1S");
+    }
+
+    @Autowired
+    protected JobWorker jobWorker;
+
+    @Autowired
+    protected JobQueue jobQueue;
+
+    /** Runs due jobs in this context until job {@code id} is DONE or DEAD (retries included), and returns it. */
+    protected Job awaitJob(long id) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 15_000;
+        while (System.currentTimeMillis() < deadline) {
+            jobWorker.runDueNow();
+            Job job = jobQueue.find(id).orElseThrow();
+            if (job.status().equals("DONE") || job.status().equals("DEAD")) {
+                return job;
+            }
+            Thread.sleep(20);
+        }
+        throw new AssertionError("job " + id + " did not finish: " + jobQueue.find(id));
     }
 
     @Autowired

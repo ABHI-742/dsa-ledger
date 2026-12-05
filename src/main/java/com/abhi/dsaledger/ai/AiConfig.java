@@ -22,6 +22,8 @@ public class AiConfig {
         DsaLedgerProperties.Embedding e = props.embedding();
         EmbeddingClient client = switch (e.provider()) {
             case "hashing" -> new HashingEmbeddingClient(e.dimensions());
+            case "onnx" -> new OnnxEmbeddingClient(java.nio.file.Path.of(e.modelDir()), e.maxTokens(),
+                e.threads(), e.dimensions());
             case "openai" -> {
                 require(e.apiKey(), "EMBEDDING_API_KEY");
                 RestClient http = builder.clone().baseUrl(e.baseUrl())

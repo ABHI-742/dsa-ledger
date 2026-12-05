@@ -1,5 +1,5 @@
 // Minimal client for the dsa-ledger API. All server text goes in through textContent, never innerHTML.
-const state = { token: localStorage.getItem('token'), user: localStorage.getItem('user'), page: 0 };
+const state = { token: localStorage.getItem('token'), refresh: localStorage.getItem('refresh'), user: localStorage.getItem('user'), page: 0 };
 const $ = (sel) => document.querySelector(sel);
 
 function el(tag, attrs = {}, ...children) {
@@ -13,24 +13,44 @@ function el(tag, attrs = {}, ...children) {
 
 function say(msg) { $('#status').textContent = msg; }
 
-async function api(path, { method = 'GET', body } = {}) {
+// Access tokens last 15 minutes. On a 401, swap the refresh token for a new pair once (shared by concurrent
+// calls, since each refresh token works only once) and retry the request.
+let refreshing = null;
+function renew() {
+  refreshing ??= fetch('/api/auth/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refreshToken: state.refresh }) })
+    .then(async (r) => { if (!r.ok) return false; const t = await r.json(); setUser(t.token, t.username, t.refreshToken); return true; })
+    .catch(() => false)
+    .finally(() => { refreshing = null; });
+  return refreshing;
+}
+
+async function api(path, { method = 'GET', body, retried = false } = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (state.token) headers.Authorization = 'Bearer ' + state.token;
   const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-  if (res.status === 401 && state.token) { logout(); throw new Error('Session expired, log in again'); }
+  if (res.status === 401 && state.token) {
+    if (!retried && state.refresh && await renew()) return api(path, { method, body, retried: true });
+    logout(); throw new Error('Session expired, log in again');
+  }
   const text = await res.text();
   const data = text ? JSON.parse(text) : null;
   if (!res.ok) throw new Error((data && (data.detail || data.title)) || res.statusText);
   return data;
 }
 
-function setUser(token, user) {
-  state.token = token; state.user = user;
+function setUser(token, user, refresh) {
+  state.token = token; state.user = user; state.refresh = refresh ?? null;
   if (token) { localStorage.setItem('token', token); localStorage.setItem('user', user); }
   else { localStorage.removeItem('token'); localStorage.removeItem('user'); }
+  if (state.refresh) localStorage.setItem('refresh', state.refresh); else localStorage.removeItem('refresh');
   $('#who').textContent = user ? 'Signed in as ' + user : 'Not signed in';
 }
-function logout() { setUser(null, null); }
+function logout() {
+  if (state.refresh) fetch('/api/auth/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refreshToken: state.refresh }) }).catch(() => {});
+  setUser(null, null);
+}
 
 // Tabs
 document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => {
@@ -149,7 +169,7 @@ $('#join-cohort').addEventListener('submit', async (e) => {
 async function loadLectures() {
   try {
     const list = $('#lecture-list'); list.replaceChildren();
-    for (const l of await api('/api/lectures')) list.append(el('li', {}, `${l.title} (${l.chunks} chunks) `, ...l.topics.map((t) => el('span', { class: 'tag' }, t))));
+    for (const l of await api('/api/lectures')) list.append(el('li', {}, `${l.title} (${l.status === 'READY' ? l.chunks + ' chunks' : l.status.toLowerCase()}) `, ...l.topics.map((t) => el('span', { class: 'tag' }, t))));
   } catch (e) { say(e.message); }
 }
 $('#ask').addEventListener('submit', async (e) => {
@@ -171,7 +191,7 @@ $('#login').addEventListener('submit', async (e) => {
   const action = e.submitter?.value === 'register' ? 'register' : 'login';
   try {
     const r = await api('/api/auth/' + action, { method: 'POST', body: { username: f.get('username'), password: f.get('password') } });
-    setUser(r.token, r.username); e.target.reset(); say(action === 'register' ? 'Account created' : 'Logged in'); loadProfile();
+    setUser(r.token, r.username, r.refreshToken); e.target.reset(); say(action === 'register' ? 'Account created' : 'Logged in'); loadProfile();
   } catch (err) { say(err.message); }
 });
 async function loadProfile() {
@@ -189,12 +209,22 @@ $('#link-leetcode').addEventListener('submit', async (e) => {
   catch (err) { say(err.message); }
 });
 $('#sync-now').addEventListener('click', async () => {
-  say('Syncing...');
-  try { const r = await api('/api/me/sync', { method: 'POST' }); say(`Sync ${r.status}: ${r.fetched} fetched, ${r.matched} in catalog, ${r.newlySolved} new${r.error ? ' - ' + r.error : ''}`); loadProfile(); }
-  catch (e) { say(e.message); }
+  try {
+    const { jobId } = await api('/api/me/sync', { method: 'POST' });
+    say('Sync queued...'); loadProfile();
+    // The sync runs as a background job; poll it (retries with backoff can take a while).
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const job = await api('/api/jobs/' + jobId);
+      if (job.status === 'DONE') { const r = job.result; say(`Sync done: ${r.fetched} fetched, ${r.matched} in catalog, ${r.newlySolved} new`); break; }
+      if (job.status === 'DEAD') { say('Sync failed: ' + job.lastError); break; }
+      if (job.lastError) say(`Sync retrying (attempt ${job.attempts}): ${job.lastError}`);
+    }
+    loadProfile();
+  } catch (e) { say(e.message); }
 });
 $('#logout').addEventListener('click', () => { logout(); loadProfile(); say('Logged out'); });
 
-setUser(state.token, state.user);
+setUser(state.token, state.user, state.refresh);
 loadTopics().catch((e) => say(e.message));
 loadProblems();

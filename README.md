@@ -2,153 +2,212 @@
 
 A practice tracker for data structures and algorithms. It keeps a catalog of problems tagged by difficulty and topic, records what each learner has solved (marked by hand or synced from LeetCode), ranks learners on global and per-cohort leaderboards, works out which topics are weakest and what to practise next, and answers questions about lecture videos from their transcripts, with a timestamped link to the moment that covers the answer.
 
-It is one Spring Boot service on PostgreSQL with pgvector, plus a small static web page. Every AI feature works offline by default. A real LLM or embedding API can be plugged in through configuration, and no code changes.
+It is one Spring Boot service built to run as several replicas. PostgreSQL (with pgvector) is the source of truth and also hosts the job queue. Redis holds the leaderboard index and rate-limit state. A local ONNX model does semantic search. Every AI feature works offline by default; a real LLM or embedding API can be plugged in through configuration, with no code changes.
 
-The idea comes from [Aryan1591/AlgoVerse](https://github.com/Aryan1591/AlgoVerse), a DSA learning platform split across Java, Node and Python services. This is an independent implementation of the same concept, written from scratch, with a different architecture: one service, PostgreSQL instead of MongoDB and Redis, and RAG in Java on pgvector instead of a Python/ChromaDB service.
+The idea comes from [Aryan1591/AlgoVerse](https://github.com/Aryan1591/AlgoVerse), a DSA learning platform split across Java, Node and Python services. This is an independent implementation of the same concept, written from scratch, with a different architecture.
 
 ## Features
 
-- **Problem catalog.** 50 well-known problems are seeded by a Flyway migration. You can filter by difficulty, topic and title search, with pagination. Admins bulk-import more problems as JSON. Imports upsert by slug, so the same file can be re-imported after edits.
+- **Problem catalog.** 50 well-known problems are seeded by a Flyway migration. Filter by difficulty, topic and title, with pagination. Admins bulk-import more as JSON; imports upsert by slug.
 - **Progress.** Mark a problem solved or unsolved. Marking is idempotent: 201 the first time, 200 after that.
-- **LeetCode sync.** Link a public LeetCode username to pull recent accepted submissions. They are matched to the catalog by slug and recorded once, keeping the earliest acceptance time. A sync can run on demand (`POST /api/me/sync`) or on a schedule (off by default). Each user's sync status and last error are stored on their profile.
-- **Leaderboards.** Score = Easy 1, Medium 3, Hard 5 points per solve. Ties share a rank (1, 2, 2, 4). The global board is public. Cohorts (a class, a batch, a group of friends) are joined with an 8-character code, and only members can see a cohort's board.
-- **Insights.** Per learner: solved counts by difficulty, coverage for each topic, the three weakest topics, current and longest streaks, recent solves, five suggested next problems from the weak topics (easiest first), and lectures tagged with those topics. If an LLM is configured, `?narrative=true` adds a short coaching paragraph written from the report.
-- **Lecture Q&A (RAG).** Admins add a lecture from a WebVTT, SRT or plain-text transcript. It is parsed into timed cues, chunked with overlap, embedded and stored in pgvector. Questions retrieve the nearest chunks. With an LLM, the answer cites sources as `[S1]`. Without one, the closest sentences are quoted verbatim. Every source carries its timestamp and a deep link (`&t=75s` for YouTube).
-- **Web page.** A dependency-free HTML/JS page at `/` covers all of the above. OpenAPI docs are at `/swagger-ui.html`.
-- **Ops.** JWT auth with roles (USER/ADMIN), liveness and readiness probes, Prometheus metrics (HTTP plus custom `dsaledger_*` timers and counters), request IDs in headers, logs and error bodies, and RFC 9457 problem-detail errors.
+- **LeetCode sync as a background job.** Link a public LeetCode username; `POST /api/me/sync` queues a job and returns 202 with its id. Accepted submissions are matched to the catalog by slug and recorded once, keeping the earliest acceptance. Network and server errors are retried with exponential backoff; "user does not exist" fails at once. Calls go through a circuit breaker and a client-side rate limit.
+- **Leaderboards.** Easy 1, Medium 3, Hard 5 points per solve. Ties share a rank (1, 2, 2, 4) and are ordered by who got there first. The global board and "my rank" come from a Redis sorted set. Cohort boards (joined with an 8-character code, visible to members only) come from SQL.
+- **Insights.** Per learner: solved counts, coverage per topic, the three weakest topics, streaks, five suggested next problems from the weak topics, and lectures tagged with them. With an LLM configured, `?narrative=true` adds a short coaching paragraph.
+- **Lecture Q&A (hybrid RAG).** Admins add a lecture from a WebVTT, SRT or plain-text transcript; the call returns 202 and a job indexes it. Transcripts are parsed into timed cues, chunked with overlap, embedded with all-MiniLM-L6-v2 running in-process on ONNX Runtime, and stored in pgvector and a Postgres full-text index. A question runs both searches and fuses the rankings with Reciprocal Rank Fusion. With an LLM the answer cites sources as `[S1]`; without one, the closest sentences are quoted. Every source carries its timestamp and a deep link (`&t=75s` for YouTube).
+- **Auth.** 15-minute JWT access tokens and rotating refresh tokens with reuse detection; logout ends a session. Login, register and refresh are rate limited per IP, lecture questions per user (429 with `Retry-After`).
+- **Idempotency keys.** Any authenticated POST accepts `Idempotency-Key`. A retried request gets the first response back instead of creating a second cohort or lecture.
+- **Ops.** Liveness and readiness probes; Prometheus metrics (HTTP plus `dsaledger_*` counters, timers and gauges for jobs, sync, RAG, leaderboard fallbacks, rate limiting and the circuit breaker); OpenTelemetry traces over OTLP (Jaeger in Compose); request IDs in headers, logs and error bodies; RFC 9457 problem-detail errors; Kubernetes manifests; k6 load-test scripts.
+- **Web page.** A dependency-free HTML/JS page at `/` covers the features above. OpenAPI docs are at `/swagger-ui.html`.
 
 ## Architecture
 
+The overview is below. Diagrams for each area (security, login and sessions, internal calls, background jobs, leaderboard, RAG, deployment) are in [docs/architecture.md](docs/architecture.md).
+
 ```mermaid
 flowchart LR
-    Browser["Web page / API client"] -->|"JWT bearer"| API
+    Client["Web page / API client"] -->|"HTTPS, JWT bearer"| LB["Load balancer / k8s Service"]
+    LB --> A1 & A2
 
-    subgraph App["dsa-ledger (Spring Boot 3.4, Java 21)"]
-        API["REST controllers"] --> Catalog["Catalog + progress"]
-        API --> Board["Leaderboard<br/>(Caffeine, evicted after commit)"]
-        API --> Insights["Insights calculator<br/>(pure function)"]
-        API --> RAG["Lecture service<br/>parse → chunk → embed → search"]
-        API --> Sync["LeetCode sync"]
-        Sched["Scheduler (optional)"] --> Sync
-        RAG --> Emb{{"EmbeddingClient<br/>hashing | openai"}}
-        RAG --> LLM{{"LlmClient<br/>none | openai | anthropic"}}
-        Insights -.->|"narrative=true"| LLM
+    subgraph A1["replica 1"]
+        direction TB
+        API1["REST API<br/>rate limit, idempotency"] --> W1["Job worker<br/>virtual threads"]
+    end
+    subgraph A2["replica N"]
+        direction TB
+        API2["REST API"] --> W2["Job worker"]
     end
 
-    Catalog --> PG[("PostgreSQL 16 + pgvector")]
-    Board --> PG
-    RAG --> PG
-    Sync --> PG
-    Sync -->|"GraphQL, public data only"| LC["leetcode.com"]
-    Emb -.->|"if configured"| EmbAPI["Embedding API"]
-    LLM -.->|"if configured"| LLMAPI["LLM API"]
+    A1 & A2 --> PG[("PostgreSQL 16 + pgvector<br/>source of truth, job queue,<br/>vector + full-text index, ShedLock")]
+    A1 & A2 --> R[("Redis<br/>leaderboard sorted set,<br/>rate-limit state")]
+    W1 & W2 -->|"circuit breaker + rate limit"| LC["leetcode.com GraphQL"]
+    A1 & A2 -.->|"OTLP traces"| J["Jaeger / collector"]
+    A1 & A2 -.->|"only if configured"| LLM["LLM / embedding API"]
 ```
 
-1. Clients register or log in and get an HS256 JWT. Its `sub` is the user ID and its `role` claim becomes the Spring authority.
-2. Solves are written with `INSERT ... ON CONFLICT DO NOTHING`, so a manual mark, a re-mark and any number of syncs never double count.
-3. A write that changes scores evicts the leaderboard cache. Eviction is deferred until the transaction commits (`TransactionAwareCacheManagerProxy`), so a reader in between cannot cache the old board for the full 30 s TTL.
-4. A sync makes the LeetCode HTTP call outside any transaction. Only the short write afterwards holds a database connection.
-5. Lecture ingest does the same: it embeds first, possibly with a remote call, then writes the lecture and its chunks in one short transaction. Questions are embedded the same way and searched by cosine distance on an HNSW index.
+1. **Progress writes** (`POST /api/me/solved/{slug}`, sync) insert with `ON CONFLICT DO NOTHING` and recompute that user's row in `user_score` in the same transaction, so the score table never disagrees with the solves. After commit, the user's entry in the Redis sorted set is updated.
+2. **Leaderboard reads** come from Redis: the top N is `ZREVRANGE`, "my rank" is one `ZCOUNT`. If Redis is down, the same queries run on `user_score` in Postgres and a fallback counter goes up. A reconciler rebuilds the Redis set from Postgres at startup and every 10 minutes.
+3. **Background work** (LeetCode sync, lecture indexing) is a row in the `job` table, enqueued in the same transaction as the data it belongs to. Every replica polls with `UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED LIMIT n) RETURNING *`, so replicas never take the same job and never wait on each other. A claimed job has a 5-minute lease; if its worker dies, another replica takes the job over.
+4. **Scheduled tasks** (queue all syncs, leaderboard reconcile, purges) run under ShedLock: one replica per tick, whatever the replica count.
 
 ## Design decisions
 
-- **One service instead of three.** The original splits the core API, the LeetCode sync and the AI into Java, Node and Python services that share a database. Here they are packages in one deployable. They share one schema and one transaction manager, and there are no cross-service writes to the same tables. The seams are still there (`LeetCodeClient`, `EmbeddingClient` and `LlmClient` interfaces), so any part could be split out later.
-- **PostgreSQL for everything.** Relational data (users, solves, cohorts) and vectors live in one database, using pgvector. That means one backup, one connection pool and real foreign keys. A deleted lecture cascades to its chunks, and a deleted problem cascades to its solves. The leaderboard is a single aggregate query, with an in-process Caffeine cache in front.
-- **Offline-first AI.** By default the embedder is a feature-hashing vectoriser: word unigrams and bigrams, light stemming, signed hashing into 384 dimensions, L2-normalised. With no LLM, answers are extractive. The app, its tests and CI therefore cost nothing and need no keys. The trade-off is that hashing matches words, not meaning: "BFS" does not match "breadth-first". Setting `EMBEDDING_PROVIDER=openai` switches to any OpenAI-compatible embeddings endpoint, asked for exactly 384 dimensions so vectors fit the same column. `LLM_PROVIDER=openai|anthropic` turns on generated answers and narratives. A wrong provider setup fails at startup, not on the first request.
-- **LeetCode by public username, no cookie.** The original syncs with the user's LeetCode session cookie. This version uses only LeetCode's public "recent accepted submissions" GraphQL query, so it never holds a credential for another site. The cost is that LeetCode caps that list at the last 20 accepted submissions, so the first sync for an established account sees only recent work. Problems can still be marked by hand.
-- **Insights as a pure function.** `InsightsCalculator` takes (catalog, solves, today) and returns the report. No I/O, so the ranking and streak rules are unit tested directly. The LLM narrative is written from that report and never replaces it. If the LLM call fails, the deterministic report is still returned.
-- **404 for cohorts you are not in.** Non-members get the same answer whether a cohort exists or not, so cohort IDs cannot be probed.
+- **One deployable, many replicas.** The original splits the API, the sync and the AI into three services. Here they are packages in one service: one schema, one transaction manager. The job queue, ShedLock, Redis and stateless JWTs let it scale horizontally. The seams (`LeetCodeClient`, `EmbeddingClient`, `LlmClient`, `JobHandler`) would let a part move out later.
+- **The job queue lives in Postgres, not a broker.** `SKIP LOCKED` gives a correct multi-consumer queue on the database the app already has, and a job is enqueued atomically with its data: a lecture and its indexing job are committed together or not at all, which a separate broker cannot promise without an outbox table. Retries use exponential backoff with equal jitter (base 5 s, cap 10 min), so jobs that failed together do not retry in lockstep. After 5 attempts a job is DEAD; admins can list and requeue dead jobs. A partial unique index on `dedupe_key` (pending jobs only) means repeated "sync now" clicks queue one job. Only the current lease holder can finish a job, so a worker presumed dead cannot overwrite the result of the worker that took over. The cost: each replica runs one indexed query every 0.5 s, and throughput is bounded by Postgres, far above what this workload needs.
+- **Redis is an index, Postgres is the truth.** The sorted-set score packs points and recency into one number, `points × 10^10 + (10^10 − 1 − lastSolvedEpochSeconds)`: more points rank first and, among equals, whoever reached the score earlier. My rank is the count of users with strictly more points, plus one. If Redis loses data or a post-commit write fails, nothing is lost: the reconciler rebuilds the set atomically (build a temp key, then `RENAME`).
+- **Hybrid retrieval, measured.** The labelled evaluation below shows what each part contributes on this corpus, including where it does not help.
+- **Local embedding model.** all-MiniLM-L6-v2 (Apache-2.0, 22 M parameters, 384 dimensions) runs in the JVM on ONNX Runtime, with a WordPiece tokenizer written in Java and checked against reference token ids. No Python sidecar and no per-query API cost. The model files are pinned by SHA-256 and baked into the Docker image. `EMBEDDING_PROVIDER=hashing` swaps in a model-free lexical embedder, `openai` any OpenAI-compatible API.
+- **Refresh token rotation with reuse detection.** Access tokens live 15 minutes and are never stored. Refresh tokens are 256 random bits, stored only as a SHA-256 hash, single use, grouped in one family per login. A token that was already used means a copy exists, so the whole family is revoked. Rotation locks the token row, so two concurrent refreshes with one token cannot both succeed.
+- **Rate limiting with GCRA in a Lua script.** The Generic Cell Rate Algorithm stores one timestamp per client and rule, with no background refill and an exact `Retry-After`. The script runs atomically in Redis on Redis's clock, so replicas with skewed clocks agree. If Redis is unreachable, each replica falls back to an in-memory copy of the same algorithm: limits loosen by the replica count but never switch off.
+- **Circuit breaker on LeetCode.** If half of the last 20 calls failed for retryable reasons, calls fail fast for 60 s instead of tying up workers on timeouts; the jobs go back to the queue with backoff. "User does not exist" is an answer, not an outage, and never opens the breaker.
+- **LeetCode by public username, no cookie.** The original syncs with the user's LeetCode session cookie. This version uses only the public "recent accepted submissions" query, so it never holds a credential for another site. LeetCode caps that list at 20.
+- **Insights as a pure function** of (catalog, solves, today), unit tested directly. The LLM narrative is written from the report and never replaces it.
+- **404 for cohorts and jobs you do not own,** so IDs cannot be probed.
+
+## Retrieval evaluation
+
+`RetrievalEvalIntegrationTest` indexes six lecture transcripts from `samples/` and asks 33 labelled questions: 17 lexical (they share words with the passage) and 16 paraphrased (they do not, for example "a function that calls itself on smaller inputs" for recursion). A hit is a chunk from the right lecture covering the labelled time. The test writes `target/rag-eval.md` and fails if quality drops below set floors.
+
+Measured on 2026-12-04 on the machine described under [End-to-end run](#end-to-end-run):
+
+| Embedder / mode | Hit@1 | Hit@3 | MRR@5 | Hit@3 lexical | Hit@3 paraphrase |
+|---|---|---|---|---|---|
+| full text only | 0.82 | 0.94 | 0.88 | 1.00 | 0.88 |
+| hashing, vector | 0.58 | 0.82 | 0.70 | 0.94 | 0.69 |
+| hashing, hybrid | 0.76 | 0.88 | 0.84 | 1.00 | 0.75 |
+| MiniLM, vector | 0.73 | 0.91 | 0.82 | 1.00 | 0.81 |
+| **MiniLM, hybrid (default)** | **0.82** | **0.94** | **0.88** | **1.00** | **0.88** |
+
+MiniLM clearly beats the lexical embedder, most of all on paraphrased questions (0.81 against 0.69 Hit@3), and hybrid lifts both embedders. But on this small, keyword-rich corpus, Postgres full-text search alone already scores as well as the hybrid. The hybrid is the default because it is never worse here and its vector side covers paraphrases full text can miss, but 33 questions over 6 lectures cannot separate the two at the top. That would take a larger, more varied corpus.
 
 ## Tests
 
-`./mvnw verify` runs 49 tests in 10 classes: about 30 s on the machine below, including starting the database container.
+`./mvnw verify` runs 89 tests in 21 classes, in 42 s on the machine below, including starting the PostgreSQL and Redis containers.
 
-- **Unit:** transcript parsing (VTT tags and headers, SRT, CRLF, repeated caption lines, plain text with `[m:ss]` stamps), chunk sizing and overlap, the hashing embedder (unit length, related text scores higher than unrelated, stop-word-only input), insights (scores, coverage, weak-topic rules, suggestion order, streaks across UTC days), the extractive answer and deep links. The LeetCode GraphQL client and the OpenAI-compatible and Anthropic clients run against canned HTTP responses (`MockRestServiceServer`). No real external API is called in tests.
-- **Integration (Testcontainers, `pgvector/pgvector:pg16`):** these use the real Flyway migrations and seed. They cover auth (register, duplicate, wrong password, tampered token), catalog filters, idempotent solves and leaderboard eviction, cohorts (join code, member-only board, leaving), admin-only import and upsert, insights, request-ID handling, health, Prometheus and OpenAPI. Sync runs with a mocked `LeetCodeClient`: matching, earliest acceptance kept, a re-sync adds nothing, and a failure is recorded on the profile. RAG ingests the two sample transcripts in `samples/` and checks that the right lecture, excerpt and timestamp link come back. It also checks the lecture filter, the 400 for a question with no searchable words, and lecture suggestions for weak topics.
+- **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); Reciprocal Rank Fusion; the hashing embedder; insights rules; extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the circuit breaker (opens on outages, not on unknown users, fails fast when open). LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses; no real external API is called.
+- **Integration (Testcontainers: `pgvector/pgvector:pg16`, `redis:7-alpine`),** with the real Flyway migrations and seed:
+  - **Job queue:** 8 threads claiming 60 jobs concurrently never claim one twice; dedupe while pending but not after; an expired lease is taken over and the old worker's late "complete" is rejected; a lease expiring on the last attempt buries the job; retry then success; retries exhausted, then DEAD, then requeue; a permanent failure skips retries.
+  - **Sync:** the job records matches once with the earliest acceptance; a second click while queued returns the same job; only the owner or an admin can read the job; an unknown user fails in one attempt; a 502 is retried and then succeeds.
+  - **Leaderboard:** the Redis and Postgres paths agree on order, ties and ranks; with Redis failing, reads fall back to Postgres.
+  - **Auth:** refresh rotation; reuse revokes the family; logout ends one session but not another; the rate limit returns 429 with `Retry-After` per IP; the Lua script and the in-memory fallback.
+  - **Idempotency:** a repeated key replays the response (same cohort id, `Idempotent-Replayed: true`); a different body with the same key is 422; keys are per user.
+  - **RAG:** ingest returns 202 and the lecture becomes READY through its job; the right lecture, excerpt and timestamp come back; a job for a deleted lecture dies without retries; re-indexing rebuilds stale lectures, skips ones with no stored transcript, and a failed re-index leaves a lecture READY on its old chunks; plus the retrieval evaluation above.
+  - Plus catalog, cohorts, admin import, insights, request IDs, health, Prometheus and OpenAPI.
+
+CI runs the same suite with `DSALEDGER_REQUIRE_MODEL=true`, so a missing model fails the build instead of skipping the MiniLM tests, and adds the evaluation table to the run summary.
 
 ### End-to-end run
 
-`scripts/e2e.sh` runs against the Compose stack. It registers two users, marks solves, builds a cohort, ingests both sample lectures as admin, asks questions, and reads insights, leaderboards, metrics and the web page. It passed on 2026-12-04 against a fresh volume. One of its questions, "Why does binary search run in logarithmic time?", retrieved the binary search lecture at 0:22, with the passage on halving the search space as the first quoted sentence. The page at `/` was also checked by hand in a browser: sign-up, then a lecture question with timestamped sources.
+`scripts/e2e.sh` runs against the Compose stack (app, PostgreSQL, Redis, Jaeger). It passed on 2026-12-05 on one Windows 11 laptop (Intel i9-13900H, 32 GB RAM, Docker 27.3.1). In that run:
 
-### Latency
+- Both sample lectures were indexed by background jobs, each DONE on the first attempt with `onnx:all-MiniLM-L6-v2`.
+- "Why does binary search run in logarithmic time?" returned the binary search lecture at 0:22, quoting the passage on halving the search space.
+- The leaderboard and "my rank" were served from Redis.
+- Refreshing rotated the token; replaying the used token returned 401, and so did the newer token after the replay (family revoked).
+- The same `Idempotency-Key` sent twice returned 201 both times with the same cohort id, the second marked `Idempotent-Replayed`.
+- Errors carried the caller's request id, and `/actuator/prometheus` showed the job, RAG and rate-limit metrics.
 
-Measured on 2026-12-04 on one Windows 11 laptop (Intel i9-13900H, 32 GB RAM, Docker 27.3.1), against the Compose stack after `scripts/e2e.sh` had loaded data. The client was `scripts/measure.py`, run in a `python:3.12-slim` container on the Compose network. It sent 1,000 sequential requests per endpoint over one keep-alive connection, after 50 warm-up requests. Offline embedder, no LLM.
+Two things the stack turned up while building:
 
-| Endpoint | p50 (ms) | p95 (ms) | p99 (ms) |
-|---|---|---|---|
-| `GET /api/problems?topic=array` | 4.34 | 8.93 | 11.04 |
-| `GET /api/leaderboard` (cached) | 0.81 | 1.24 | 1.77 |
-| `GET /api/me/insights` | 4.10 | 5.61 | 8.57 |
-| `POST /api/lectures/ask` (2 lectures, 7 chunks, no LLM) | 1.81 | 3.15 | 4.23 |
+- Lectures added before transcripts were stored could not be re-indexed, and the failure handler then marked them FAILED even though their old chunks still answered questions. Re-index now skips such lectures and reports them, and a failed re-index keeps a lecture READY with the error shown.
+- Running the script several times in a minute got the fourth login a 429: the per-IP limit on credential endpoints working as intended.
 
-These are single-client numbers from one machine with a tiny dataset, not a capacity figure. With a remote LLM, ask latency would be dominated by the model call, which was not measured. Two things came out of measuring:
+### Load test
 
-- Insights was at 8.5 ms p50 until Hibernate batch fetching replaced one topic query per problem; after that it was 4.1 ms.
-- Run from Windows against the published port, the Python client showed POST p50 near 57 ms, while the server's own timer for the ask logic averaged 3.6 ms. The difference was in the host-to-container network hop, not the app (curl from the host took 8 to 17 ms), which is why the table above was measured from inside the Docker network.
+`load/k6-mixed.js` drives a mixed workload (catalog, leaderboard, my rank, insights, solve and unsolve writes, lecture questions) from 50 virtual users, and `load/k6-ratelimit.js` checks that the limiter returns 429 with `Retry-After`. Both run in a container on the Compose network, so Docker Desktop's port forwarding does not distort the numbers:
+
+```bash
+RATE_LIMIT_ENABLED=false docker compose up -d   # one IP sending everything would otherwise be throttled
+docker run --rm -i --network dsa-ledger_default -e BASE=http://app:8080 grafana/k6 run - < load/k6-mixed.js
+```
+
+**These scripts have not been run yet, so this README reports no throughput figures.** Measurements will be added here with their date and machine.
 
 ## Run it
 
-Needs Docker. With Java 21 you can also run it without the app container.
+Needs Docker. With Java 21 you can also run the app outside a container.
 
 ```bash
-docker compose up -d --build        # PostgreSQL + pgvector and the app on :8080
+docker compose up -d --build        # PostgreSQL + pgvector, Redis, Jaeger and the app on :8080
 bash scripts/e2e.sh                 # optional: load demo data and exercise every feature
 ```
 
-Open http://localhost:8080 for the web page or http://localhost:8080/swagger-ui.html for the API. Compose creates an admin user from `ADMIN_USERNAME` / `ADMIN_PASSWORD` (local defaults are in `docker-compose.yml`; put real values in a `.env` file). Admins are the only users who can import problems or add lectures.
+- Web page: http://localhost:8080. API docs: http://localhost:8080/swagger-ui.html. Traces: http://localhost:16686.
+- Compose creates an admin from `ADMIN_USERNAME` / `ADMIN_PASSWORD` (local defaults are in `docker-compose.yml`; put real values in a `.env` file).
+- The image build downloads the MiniLM model (90 MB) and checks its SHA-256. To run outside Docker: `bash scripts/fetch-model.sh`, `docker compose up -d postgres redis`, then `./mvnw spring-boot:run`.
 
-Without the app container: `docker compose up -d postgres`, then `./mvnw spring-boot:run`.
+### Kubernetes
+
+`deploy/k8s` is a kustomize base:
+
+- A Deployment: 2 replicas, rolling updates that never drop capacity, startup/liveness/readiness probes on the Actuator health groups, non-root, read-only root filesystem with a `/tmp` emptyDir for ONNX Runtime's native library, all capabilities dropped, restricted Pod Security.
+- A Service, a CPU-based HorizontalPodAutoscaler (2 to 6 replicas) and a PodDisruptionBudget.
+
+PostgreSQL with pgvector and Redis are expected as managed services. Create the secret described in `secret.example.yaml`, set the image and endpoints, then run `kubectl apply -k deploy/k8s`.
 
 ### Adding a lecture
 
 ```bash
 curl -X POST localhost:8080/api/admin/lectures -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H 'Content-Type: application/json' \
+  -H 'Content-Type: application/json' -H "Idempotency-Key: $(uuidgen)" \
   -d '{"title":"Binary search","videoUrl":"https://www.youtube.com/watch?v=...","topics":["binary-search"],
        "transcript":"WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nToday: binary search..."}'
+# 202 {"lectureId":7,"jobId":42,"status":"PROCESSING"}; poll GET /api/jobs/42 until DONE
 ```
 
-Transcripts are supplied by whoever adds the lecture: the app does not download videos or captions.
+Transcripts are supplied by whoever adds the lecture; the app does not download videos or captions. After changing the embedding provider, `POST /api/admin/lectures/reindex` queues re-embedding of every lecture indexed with another model. Lectures keep answering from their old chunks until each swap.
 
-### Plugging in an LLM or embedding API
+### Configuration
 
-All of these are optional environment variables:
+All optional environment variables:
 
 | Variable | Values | Effect |
 |---|---|---|
-| `LLM_PROVIDER` | `none` (default), `openai`, `anthropic` | `openai` means any OpenAI-compatible `/chat/completions` endpoint (OpenAI, Ollama, vLLM, ...) |
-| `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | | Base URL defaults to the provider's public API. Model and key are required when a provider is set |
-| `EMBEDDING_PROVIDER` | `hashing` (default), `openai` | `openai` means any OpenAI-compatible `/embeddings` endpoint that accepts `dimensions: 384` |
-| `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY` | | Model defaults to `text-embedding-3-small` |
-| `LEETCODE_SYNC_ENABLED` | `false` (default), `true` | Syncs every linked user every 6 h |
+| `EMBEDDING_PROVIDER` | `onnx` (default), `hashing`, `openai` | `onnx` = local MiniLM; `openai` = any OpenAI-compatible `/embeddings` that accepts `dimensions: 384` |
+| `RAG_RETRIEVAL` | `hybrid` (default), `vector`, `text` | Retrieval mode |
+| `LLM_PROVIDER` | `none` (default), `openai`, `anthropic` | `openai` = any OpenAI-compatible `/chat/completions` (OpenAI, Ollama, vLLM, ...) |
+| `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | | Model and key are required when a provider is set |
+| `LEETCODE_SYNC_ENABLED` | `false` (default), `true` | Queues a sync for every linked user every 6 h |
+| `JOBS_ENABLED`, `JOBS_CONCURRENCY` | `true`, `4` | Job worker on or off (for an API-only replica), and jobs per replica |
+| `JWT_TTL`, `JWT_REFRESH_TTL` | `PT15M`, `P14D` | Token lifetimes |
+| `RATE_LIMIT_ENABLED` | `true` | Login/register/refresh 10/min per IP, questions 30/min per user |
+| `MANAGEMENT_OTLP_TRACING_ENDPOINT`, `TRACING_SAMPLE_PROBABILITY` | unset, `0.1` | Trace export over OTLP/HTTP |
 
-For example, `LLM_PROVIDER=anthropic LLM_MODEL=claude-haiku-5-5 LLM_API_KEY=... docker compose up -d`. Lectures ingested with one embedding provider must be re-ingested after switching to another, because the vectors are not comparable.
+For example: `LLM_PROVIDER=anthropic LLM_MODEL=claude-haiku-5-5 LLM_API_KEY=... docker compose up -d`.
 
 ## API overview
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| `POST /api/auth/register`, `/login` | anyone | Get a JWT |
+| `POST /api/auth/register`, `/login`, `/refresh`, `/logout` | anyone | Tokens |
 | `GET /api/problems`, `/api/problems/{slug}`, `/api/topics` | anyone (solved flags with a token) | Catalog |
-| `GET /api/leaderboard` | anyone | Global ranking |
+| `GET /api/leaderboard`, `/api/leaderboard/me` | anyone / user | Global ranking, my rank |
 | `GET /api/me`, `/api/me/solved`, `/api/me/insights` | user | Profile, solves, report |
 | `POST/DELETE /api/me/solved/{slug}` | user | Mark or unmark |
-| `PUT /api/me/leetcode`, `POST /api/me/sync` | user | Link and sync LeetCode |
+| `PUT /api/me/leetcode`, `POST /api/me/sync` | user | Link LeetCode, queue a sync (202) |
+| `GET /api/jobs/{id}` | owner or admin | Job status and result |
 | `POST /api/cohorts`, `POST /api/cohorts/join`, `GET /api/cohorts`, `GET /api/cohorts/{id}/leaderboard`, `DELETE /api/cohorts/{id}/members/me` | user | Cohorts |
 | `GET /api/lectures`, `POST /api/lectures/ask` | anyone / user | Lecture list, Q&A |
 | `POST /api/admin/problems/import`, `DELETE /api/admin/problems/{slug}` | admin | Catalog admin |
-| `POST /api/admin/lectures`, `DELETE /api/admin/lectures/{id}` | admin | Lecture admin |
+| `POST /api/admin/lectures` (202), `POST /api/admin/lectures/reindex`, `DELETE /api/admin/lectures/{id}` | admin | Lecture admin |
+| `GET /api/admin/jobs?status=DEAD`, `GET /api/admin/jobs/stats`, `POST /api/admin/jobs/{id}/retry` | admin | Job admin |
 
 ## Tech stack
 
-Java 21, Spring Boot 3.4 (Web, Data JPA, Security with the OAuth2 resource server for JWT, Validation, Actuator, Cache), PostgreSQL 16 with pgvector (HNSW, cosine), Flyway, Caffeine, Micrometer with Prometheus, springdoc-openapi, JUnit 5, Testcontainers, Docker Compose and GitHub Actions.
+Java 21 (virtual threads), Spring Boot 3.4 (Web, Data JPA, JDBC, Security with the OAuth2 resource server, Validation, Actuator, Data Redis), PostgreSQL 16 with pgvector (HNSW) and full-text search, Flyway, Redis 7, ONNX Runtime with all-MiniLM-L6-v2, Resilience4j, ShedLock, Micrometer with Prometheus and OpenTelemetry (OTLP), springdoc-openapi, JUnit 5, Testcontainers, k6, Docker Compose, Kubernetes (kustomize) and GitHub Actions.
 
 ## Limitations
 
-- **The LeetCode client has only been run against canned responses** in tests. It was not run against leetcode.com while building this. LeetCode's GraphQL schema is unofficial and can change, and its recent list is capped at 20 accepted submissions. Only problems in the catalog are counted.
-- **The offline embedder is lexical.** It finds passages that share words with the question, not ones that mean the same thing, and extractive answers are quoted sentences, not explanations. The remote LLM and embedding clients are covered only by request/response tests against canned replies, not by calls to a real API.
-- **Scale:** insights load the whole catalog per request (fine for hundreds of problems, not for tens of thousands). The leaderboard is aggregated on demand behind a 30 s per-instance cache. With several app instances, each has its own cache and its own scheduler, so a scheduled sync would run once per instance; a lock such as ShedLock would be needed.
-- **Auth is minimal:** no refresh tokens, no token revocation, no password reset, no rate limiting on login. Prometheus and health endpoints are unauthenticated, so they belong behind a private network.
+- **No load-test numbers yet.** The k6 scripts exist but have not been run, so there are no throughput or latency figures under concurrency. The earlier single-client latency table was removed, because it measured the previous architecture (an in-process cache instead of Redis).
+- **The Kubernetes manifests have only been rendered** with `kubectl kustomize`, not applied to a cluster. The `preStop` sleep action needs Kubernetes 1.30 or later.
+- **The LeetCode client has only been run against canned responses** in tests, not against leetcode.com. LeetCode's GraphQL schema is unofficial and can change, and its recent list is capped at 20 accepted submissions. Only problems in the catalog are counted.
+- **Retrieval quality is measured on a small corpus** (6 lectures, 33 questions); see the evaluation for what it can and cannot show. Extractive answers are quoted sentences, not explanations. The remote LLM and embedding clients are covered only by tests against canned replies.
+- **Lectures added before transcripts were stored** (the first release) cannot be re-indexed with a new model. Until they are uploaded again they are found through full-text search only, since vector search compares only chunks embedded with the current model.
+- **Security gaps:**
+  - The JWT key is a shared symmetric secret; asymmetric keys (RS256/EdDSA with a JWKS endpoint) would let other services verify tokens without being able to mint them.
+  - There is no password reset and no multi-factor login.
+  - The web page keeps tokens in `localStorage`, which an XSS bug could read; an httpOnly cookie would need CSRF protection in return.
+  - Prometheus and health endpoints are unauthenticated and belong behind a private network.
+- **Rate limits fall back to per-replica memory when Redis is down,** so during an outage the effective limit is the configured limit times the replica count.
+- **Insights load the whole catalog per request:** fine for hundreds of problems, not for tens of thousands.
 - **Streaks use UTC days,** not the learner's time zone.
-- **The web page** is a thin client for trying the API, not a polished product UI. The JWT is kept in `localStorage`.
-- Latency figures are from one laptop and one sequential client with a tiny dataset (see above). No load test has been run.
+- **The web page** is a thin client for trying the API, not a polished product UI.

@@ -1,0 +1,33 @@
+WEBVTT
+
+NOTE Sample lecture transcript written for dsa-ledger demos and retrieval evaluation.
+
+00:00:00.000 --> 00:00:08.000
+Dynamic programming is recursion plus memory. When the same subproblem shows up again and again, solve it once and store the answer.
+
+00:00:08.000 --> 00:00:16.000
+Two properties tell you DP applies: overlapping subproblems, and optimal substructure, meaning the best answer is built from best answers to smaller pieces.
+
+00:00:16.000 --> 00:00:25.000
+Fibonacci is the classic example. The naive recursive version recomputes the same values and takes exponential time. With a memo table it becomes linear.
+
+00:00:25.000 --> 00:00:34.000
+Top-down means memoized recursion: write the recursive function, then cache results in a map keyed by the arguments.
+
+00:00:34.000 --> 00:00:43.000
+Bottom-up means tabulation: fill an array from the smallest subproblems upward, so every value you need is already computed.
+
+00:00:43.000 --> 00:00:52.000
+Climbing stairs has the same shape as Fibonacci. The number of ways to reach step n is the ways to reach n minus one plus the ways to reach n minus two.
+
+00:00:52.000 --> 00:01:02.000
+For coin change, let dp of amount be the fewest coins that sum to that amount. Try every coin and take one plus the best answer for the remaining amount.
+
+00:01:02.000 --> 00:01:11.000
+Often you only need the last row or the last two values, so the table can shrink from O of n squared space to O of n, or even constant space.
+
+00:01:11.000 --> 00:01:20.000
+Edit distance compares two strings with a two dimensional table: insert, delete or replace, and take the cheapest of the three neighbours plus one.
+
+00:01:20.000 --> 00:01:28.000
+The hardest part is defining the state. Say in words what dp of i means before you write any code.

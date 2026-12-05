@@ -4,7 +4,7 @@ import java.time.Instant;
 import java.util.List;
 
 import com.abhi.dsaledger.auth.CurrentUser;
-import com.abhi.dsaledger.leaderboard.LeaderboardService;
+import com.abhi.dsaledger.leaderboard.ScoreService;
 import com.abhi.dsaledger.problem.Problem;
 import com.abhi.dsaledger.problem.ProblemRepository;
 import com.abhi.dsaledger.sync.LeetCodeSyncService;
@@ -47,15 +47,15 @@ public class ProgressController {
     private final AppUserRepository users;
     private final ProblemRepository problems;
     private final SolvedProblemRepository solved;
-    private final LeaderboardService leaderboard;
+    private final ScoreService scores;
     private final LeetCodeSyncService sync;
 
     public ProgressController(AppUserRepository users, ProblemRepository problems, SolvedProblemRepository solved,
-                              LeaderboardService leaderboard, LeetCodeSyncService sync) {
+                              ScoreService scores, LeetCodeSyncService sync) {
         this.users = users;
         this.problems = problems;
         this.solved = solved;
-        this.leaderboard = leaderboard;
+        this.scores = scores;
         this.sync = sync;
     }
 
@@ -84,7 +84,7 @@ public class ProgressController {
         int inserted = solved.insertIfAbsent(CurrentUser.id(jwt), p.getId(), Instant.now(),
             SolvedProblem.Source.MANUAL.name());
         if (inserted > 0) {
-            leaderboard.evictAll();
+            scores.recompute(CurrentUser.id(jwt));
         }
         return ResponseEntity.status(inserted > 0 ? HttpStatus.CREATED : HttpStatus.OK).build();
     }
@@ -95,7 +95,7 @@ public class ProgressController {
     public void unmark(@PathVariable String slug, @AuthenticationPrincipal Jwt jwt) {
         Problem p = problems.findBySlug(slug).orElseThrow(() -> ApiException.notFound("problem"));
         if (solved.deleteOne(CurrentUser.id(jwt), p.getId()) > 0) {
-            leaderboard.evictAll();
+            scores.recompute(CurrentUser.id(jwt));
         }
     }
 
@@ -109,9 +109,14 @@ public class ProgressController {
         return me(jwt);
     }
 
+    public record SyncQueued(long jobId, String status) {
+    }
+
+    /** Queues a LeetCode sync (202). Poll GET /api/jobs/{jobId}, or watch syncStatus on GET /api/me. */
     @PostMapping("/sync")
-    public LeetCodeSyncService.SyncResult syncNow(@AuthenticationPrincipal Jwt jwt) {
-        return sync.syncUser(CurrentUser.id(jwt));
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public SyncQueued syncNow(@AuthenticationPrincipal Jwt jwt) {
+        return new SyncQueued(sync.enqueue(CurrentUser.id(jwt)), "QUEUED");
     }
 
     private AppUser user(Jwt jwt) {

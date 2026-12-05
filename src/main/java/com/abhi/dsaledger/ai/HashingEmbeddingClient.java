@@ -67,7 +67,7 @@ public class HashingEmbeddingClient implements EmbeddingClient {
         return v;
     }
 
-    static List<String> tokens(String text) {
+    public static List<String> tokens(String text) {
         List<String> out = new ArrayList<>();
         for (String raw : text.toLowerCase(Locale.ROOT).split("[^a-z0-9]+")) {
             if (raw.isEmpty() || STOP.contains(raw)) {

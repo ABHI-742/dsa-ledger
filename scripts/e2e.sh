@@ -57,8 +57,17 @@ print(json.dumps({"title": title, "videoUrl": url or None, "topics": topics.spli
                   "transcript": open(path, encoding="utf-8").read()}))
 PYEOF
 }
-req POST /api/admin/lectures "$ADMIN" "$(mk_body 'Binary search in depth' 'https://www.youtube.com/watch?v=example' binary-search "$HERE/samples/binary-search.vtt")"; echo
-req POST /api/admin/lectures "$ADMIN" "$(mk_body 'Graph traversal' '' graph,bfs,dfs "$HERE/samples/graph-traversal.srt")"; echo
+wait_job() { # polls a background job until it is DONE or DEAD, then prints it
+  for _ in $(seq 1 120); do
+    J=$(req GET "/api/jobs/$1" "$ADMIN")
+    case "$(echo "$J" | json 'd["status"]')" in DONE|DEAD) echo "$J" | json '"job %s %s after %s attempt(s): %s" % (d["id"], d["status"], d["attempts"], d["result"] or d["lastError"])'; return;; esac
+    sleep 0.5
+  done
+  echo "job $1 did not finish"; exit 1
+}
+J1=$(req POST /api/admin/lectures "$ADMIN" "$(mk_body 'Binary search in depth' 'https://www.youtube.com/watch?v=example' binary-search "$HERE/samples/binary-search.vtt")" | json 'd["jobId"]')
+J2=$(req POST /api/admin/lectures "$ADMIN" "$(mk_body 'Graph traversal' '' graph,bfs,dfs "$HERE/samples/graph-traversal.srt")" | json 'd["jobId"]')
+wait_job "$J1"; wait_job "$J2"
 
 step "Ask"
 req POST /api/lectures/ask "$U1" '{"question":"Why does binary search run in logarithmic time?"}' \
@@ -70,13 +79,36 @@ step "Insights for maya"
 req GET /api/me/insights "$U1" | json '"solved=%d score=%d streak=%d weakest=%s next=%s lectures=%s" % (d["report"]["solved"], d["report"]["score"], d["report"]["streaks"]["current"], d["report"]["weakestTopics"], [p["slug"] for p in d["report"]["nextProblems"]], [l["title"] for l in d["lectures"]])'
 
 step "Global leaderboard (top 3)"
-req GET "/api/leaderboard?limit=3" | json '[(e["rank"], e["username"], e["score"]) for e in d]'
+req GET "/api/leaderboard?limit=3" | json '(d["source"], [(e["rank"], e["username"], e["score"]) for e in d["entries"]])'
+
+step "My rank (Redis sorted set)"
+req GET /api/leaderboard/me "$U1" | json '"source=%s rank=%s score=%s" % (d["source"], d["rank"], d["score"])'
+
+step "Refresh token rotation and reuse detection"
+R1=$(req POST /api/auth/login "" "{\"username\":\"maya$SUFFIX\",\"password\":\"password123\"}" | json 'd["refreshToken"]')
+R2=$(req POST /api/auth/refresh "" "{\"refreshToken\":\"$R1\"}" | json 'd["refreshToken"]')
+echo "first refresh rotated the token: $([ -n "$R2" ] && [ "$R2" != "$R1" ] && echo yes || echo NO)"
+curl -sS -o /dev/null -w "replay of the used token -> %{http_code}\n" -X POST "$BASE/api/auth/refresh" \
+  -H 'Content-Type: application/json' -d "{\"refreshToken\":\"$R1\"}"
+curl -sS -o /dev/null -w "the newer token after the replay (family revoked) -> %{http_code}\n" -X POST "$BASE/api/auth/refresh" \
+  -H 'Content-Type: application/json' -d "{\"refreshToken\":\"$R2\"}"
+
+step "Idempotency-Key"
+KEY="e2e-$SUFFIX"
+for i in 1 2; do
+  curl -sS -i -X POST "$BASE/api/cohorts" -H "Authorization: Bearer $U2" -H 'Content-Type: application/json' \
+    -H "Idempotency-Key: $KEY" -d '{"name":"Weekend batch"}' \
+    | "$PY" -c "import json,sys; h,b=sys.stdin.read().replace(chr(13),'').split(chr(10)*2,1); print(h.splitlines()[0], '| replayed:', 'idempotent-replayed: true' in h.lower(), '| cohort id', json.loads(b)['id'])"
+done
+
+step "Job queue stats (admin)"
+req GET /api/admin/jobs/stats "$ADMIN"; echo
 
 step "Errors carry the request id"
 curl -sS -H 'X-Request-Id: e2e-check-1' "$BASE/api/problems/no-such-problem"; echo
 
 step "Metrics"
-curl -sS "$BASE/actuator/prometheus" | grep -E '^dsaledger_(rag_ask_seconds_count|rag_chunks_ingested_total)' || true
+curl -sS "$BASE/actuator/prometheus" | grep -E '^dsaledger_(rag_ask_seconds_count|rag_chunks_ingested_total|jobs\{|jobs_run_seconds_count|ratelimit_decisions_total)' || true
 
 step "Frontend"
 curl -sS -o /dev/null -w "GET / -> %{http_code}\n" "$BASE/"

@@ -7,6 +7,9 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
+import com.abhi.dsaledger.ratelimit.RateLimitFilter;
+import com.abhi.dsaledger.ratelimit.RateLimiter;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -21,13 +24,19 @@ import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
 
 @Configuration
 public class SecurityConfig {
 
     @Bean
-    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    SecurityFilterChain securityFilterChain(HttpSecurity http, RateLimiter limiter, ObjectMapper json,
+                                            DsaLedgerProperties props) throws Exception {
+        if (props.rateLimit().enabled()) {
+            http.addFilterAfter(new RateLimitFilter(limiter, json, props.rateLimit()),
+                BearerTokenAuthenticationFilter.class);
+        }
         http
             // Bearer tokens only, no cookies, so there is no CSRF surface to protect.
             .csrf(csrf -> csrf.disable())

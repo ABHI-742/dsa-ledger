@@ -1,7 +1,10 @@
 package com.abhi.dsaledger;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -13,21 +16,31 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
+import com.abhi.dsaledger.jobs.Job;
 import com.abhi.dsaledger.sync.LeetCodeClient;
 import com.abhi.dsaledger.sync.LeetCodeClient.AcceptedSubmission;
+import com.abhi.dsaledger.sync.LeetCodeClient.LeetCodeException;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
-/** The LeetCode client is replaced by a mock: the sync logic and SQL run for real, the network does not. */
+/**
+ * The LeetCode client is replaced by a mock: the job queue, circuit breaker, sync logic and SQL run for real,
+ * the network does not.
+ */
 class SyncIntegrationTest extends IntegrationTestBase {
 
     @MockitoBean
     LeetCodeClient leetCode;
 
+    private long queueSync(String token) throws Exception {
+        return body(mvc.perform(auth(post("/api/me/sync"), token)).andExpect(status().isAccepted())
+            .andExpect(jsonPath("$.status").value("QUEUED"))).get("jobId").asLong();
+    }
+
     @Test
-    void syncRecordsCatalogMatchesOnceAndKeepsTheEarliestAcceptance() throws Exception {
+    void syncRunsAsAJobAndRecordsCatalogMatchesOnceWithTheEarliestAcceptance() throws Exception {
         String token = newUser("sync");
-        mvc.perform(jsonBody(auth(post("/api/me/sync"), token), Map.of())).andExpect(status().isBadRequest());
+        mvc.perform(auth(post("/api/me/sync"), token)).andExpect(status().isBadRequest());
 
         mvc.perform(jsonBody(auth(put("/api/me/leetcode"), token), Map.of("username", "lc_handle")))
             .andExpect(status().isOk()).andExpect(jsonPath("$.leetcodeUsername").value("lc_handle"));
@@ -40,11 +53,23 @@ class SyncIntegrationTest extends IntegrationTestBase {
             new AcceptedSubmission("edit-distance", "Edit Distance", later),
             new AcceptedSubmission("not-in-our-catalog", "Something Else", later)));
 
-        mvc.perform(auth(post("/api/me/sync"), token)).andExpect(status().isOk())
-            .andExpect(jsonPath("$.status").value("OK"))
-            .andExpect(jsonPath("$.fetched").value(3))
-            .andExpect(jsonPath("$.matched").value(2))
-            .andExpect(jsonPath("$.newlySolved").value(2));
+        long jobId = queueSync(token);
+        // Clicking again while it is queued returns the same job rather than queuing a second one.
+        assertThat(queueSync(token)).isEqualTo(jobId);
+        mvc.perform(auth(get("/api/me"), token)).andExpect(jsonPath("$.syncStatus").value("QUEUED"));
+
+        Job job = awaitJob(jobId);
+        assertThat(job.status()).isEqualTo("DONE");
+        assertThat(job.result().get("fetched").asInt()).isEqualTo(3);
+        assertThat(job.result().get("matched").asInt()).isEqualTo(2);
+        assertThat(job.result().get("newlySolved").asInt()).isEqualTo(2);
+        verify(leetCode, times(1)).recentAccepted(eq("lc_handle"), anyInt());
+
+        // The owner can read the job; another user cannot even see that it exists.
+        mvc.perform(auth(get("/api/jobs/" + jobId), token)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("DONE")).andExpect(jsonPath("$.type").value("leetcode-sync"));
+        mvc.perform(auth(get("/api/jobs/" + jobId), newUser("nosy"))).andExpect(status().isNotFound());
+        mvc.perform(auth(get("/api/jobs/" + jobId), adminToken())).andExpect(status().isOk());
 
         mvc.perform(auth(get("/api/me/solved"), token))
             .andExpect(jsonPath("$.length()").value(2))
@@ -52,7 +77,7 @@ class SyncIntegrationTest extends IntegrationTestBase {
             .andExpect(jsonPath("$[0].source").value("LEETCODE"));
 
         // A second sync with the same data changes nothing.
-        mvc.perform(auth(post("/api/me/sync"), token)).andExpect(jsonPath("$.newlySolved").value(0));
+        assertThat(awaitJob(queueSync(token)).result().get("newlySolved").asInt()).isZero();
         mvc.perform(auth(get("/api/me"), token))
             .andExpect(jsonPath("$.syncStatus").value("OK"))
             .andExpect(jsonPath("$.lastSyncedAt").exists())
@@ -60,19 +85,37 @@ class SyncIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
-    void failedSyncIsRecordedOnTheProfile() throws Exception {
+    void unknownUserFailsAtOnceWithoutRetries() throws Exception {
         String token = newUser("syncfail");
         mvc.perform(jsonBody(auth(put("/api/me/leetcode"), token), Map.of("username", "ghost_user")))
             .andExpect(status().isOk());
         when(leetCode.recentAccepted(eq("ghost_user"), anyInt()))
-            .thenThrow(new LeetCodeClient.LeetCodeException("LeetCode: That user does not exist."));
+            .thenThrow(new LeetCodeException("LeetCode: That user does not exist.", false));
 
-        mvc.perform(auth(post("/api/me/sync"), token)).andExpect(status().isOk())
-            .andExpect(jsonPath("$.status").value("FAILED"))
-            .andExpect(jsonPath("$.error").value("LeetCode: That user does not exist."));
+        Job job = awaitJob(queueSync(token));
+        assertThat(job.status()).isEqualTo("DEAD");
+        assertThat(job.attempts()).isEqualTo(1);
+        assertThat(job.lastError()).isEqualTo("LeetCode: That user does not exist.");
         mvc.perform(auth(get("/api/me"), token))
             .andExpect(jsonPath("$.syncStatus").value("FAILED"))
             .andExpect(jsonPath("$.syncError").value("LeetCode: That user does not exist."));
+    }
+
+    @Test
+    void temporaryFailureIsRetriedWithBackoffAndThenSucceeds() throws Exception {
+        String token = newUser("flaky");
+        mvc.perform(jsonBody(auth(put("/api/me/leetcode"), token), Map.of("username", "flaky_net")))
+            .andExpect(status().isOk());
+        when(leetCode.recentAccepted(eq("flaky_net"), anyInt()))
+            .thenThrow(new LeetCodeException("LeetCode request failed: 502 Bad Gateway", true))
+            .thenReturn(List.of(new AcceptedSubmission("climbing-stairs", "Climbing Stairs", Instant.now())));
+
+        Job job = awaitJob(queueSync(token));
+        assertThat(job.status()).isEqualTo("DONE");
+        assertThat(job.attempts()).isEqualTo(2);
+        assertThat(job.result().get("newlySolved").asInt()).isEqualTo(1);
+        mvc.perform(auth(get("/api/me"), token)).andExpect(jsonPath("$.syncStatus").value("OK"))
+            .andExpect(jsonPath("$.syncError").doesNotExist());
     }
 
     @Test

@@ -28,17 +28,24 @@ public class AuthController {
     public record LoginRequest(@NotBlank String username, @NotBlank String password) {
     }
 
-    public record TokenResponse(String token, String username, String role) {
+    public record RefreshRequest(@NotBlank @Size(max = 100) String refreshToken) {
+    }
+
+    /** {@code token} is the short-lived JWT for the Authorization header; {@code expiresIn} is in seconds. */
+    public record TokenResponse(String token, String refreshToken, long expiresIn, String username, String role) {
     }
 
     private final AppUserRepository users;
     private final PasswordEncoder passwordEncoder;
     private final TokenService tokens;
+    private final RefreshTokenService refreshTokens;
 
-    public AuthController(AppUserRepository users, PasswordEncoder passwordEncoder, TokenService tokens) {
+    public AuthController(AppUserRepository users, PasswordEncoder passwordEncoder, TokenService tokens,
+                          RefreshTokenService refreshTokens) {
         this.users = users;
         this.passwordEncoder = passwordEncoder;
         this.tokens = tokens;
+        this.refreshTokens = refreshTokens;
     }
 
     @PostMapping("/register")
@@ -61,7 +68,26 @@ public class AuthController {
         return response(user);
     }
 
+    /** Swaps a refresh token for a new access token and the next refresh token (the old one stops working). */
+    @PostMapping("/refresh")
+    @Transactional(noRollbackFor = ApiException.class)
+    public TokenResponse refresh(@Valid @RequestBody RefreshRequest req) {
+        RefreshTokenService.Issued next = refreshTokens.rotate(req.refreshToken());
+        AppUser user = users.findById(next.userId())
+            .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "invalid or expired refresh token"));
+        return new TokenResponse(tokens.issue(user), next.token(), tokens.ttlSeconds(), user.getUsername(),
+            user.getRole().name());
+    }
+
+    /** Ends the session: the refresh token's family is revoked. Access tokens expire on their own (minutes). */
+    @PostMapping("/logout")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void logout(@Valid @RequestBody RefreshRequest req) {
+        refreshTokens.revoke(req.refreshToken());
+    }
+
     private TokenResponse response(AppUser user) {
-        return new TokenResponse(tokens.issue(user), user.getUsername(), user.getRole().name());
+        return new TokenResponse(tokens.issue(user), refreshTokens.issue(user.getId()), tokens.ttlSeconds(),
+            user.getUsername(), user.getRole().name());
     }
 }

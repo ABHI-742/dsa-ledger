@@ -1,0 +1,50 @@
+{
+  "lectures": [
+    {"file": "binary-search.vtt", "title": "Binary search in depth", "topics": ["binary-search"]},
+    {"file": "graph-traversal.srt", "title": "Graph traversal", "topics": ["graph", "bfs", "dfs"]},
+    {"file": "dynamic-programming.vtt", "title": "Dynamic programming", "topics": ["dynamic-programming"]},
+    {"file": "heaps.srt", "title": "Heaps and priority queues", "topics": ["heap"]},
+    {"file": "two-pointers.vtt", "title": "Two pointers and sliding windows", "topics": ["two-pointers", "sliding-window"]},
+    {"file": "hashing.srt", "title": "Hash maps", "topics": ["hash-table"]}
+  ],
+  "questions": [
+    {"q": "Why does binary search run in logarithmic time?", "lecture": "binary-search.vtt", "expect": "halving is why", "kind": "lexical"},
+    {"q": "How should I compute mid to avoid overflow?", "lecture": "binary-search.vtt", "expect": "can overflow", "kind": "lexical"},
+    {"q": "How do I search a rotated sorted array?", "lecture": "binary-search.vtt", "expect": "Rotated sorted arrays", "kind": "lexical"},
+    {"q": "Can I use bisection to find the minimum speed that still finishes in time?", "lecture": "binary-search.vtt", "expect": "binary search on the answer", "kind": "paraphrase"},
+    {"q": "my loop on low and high skips the final element", "lecture": "binary-search.vtt", "expect": "miss the last candidate", "kind": "paraphrase"},
+
+    {"q": "Why does BFS find the shortest path in an unweighted graph?", "lecture": "graph-traversal.srt", "expect": "shortest path", "kind": "lexical"},
+    {"q": "How do I count islands in a grid?", "lecture": "graph-traversal.srt", "expect": "islands", "kind": "lexical"},
+    {"q": "my traversal never terminates when the graph has a loop", "lecture": "graph-traversal.srt", "expect": "visited set", "kind": "paraphrase"},
+    {"q": "how do I order courses that depend on other courses", "lecture": "graph-traversal.srt", "expect": "topological sort", "kind": "paraphrase"},
+    {"q": "what data structure represents the neighbours of every vertex", "lecture": "graph-traversal.srt", "expect": "adjacency list", "kind": "paraphrase"},
+
+    {"q": "What is the difference between memoization and tabulation?", "lecture": "dynamic-programming.vtt", "expect": "Bottom-up means tabulation", "kind": "lexical"},
+    {"q": "How do I solve coin change with the fewest coins?", "lecture": "dynamic-programming.vtt", "expect": "fewest coins", "kind": "lexical"},
+    {"q": "How does edit distance compare two strings?", "lecture": "dynamic-programming.vtt", "expect": "Edit distance", "kind": "lexical"},
+    {"q": "my recursive solution is exponentially slow because it repeats work", "lecture": "dynamic-programming.vtt", "expect": "exponential time", "kind": "paraphrase"},
+    {"q": "how can I cut the memory my table uses", "lecture": "dynamic-programming.vtt", "expect": "constant space", "kind": "paraphrase"},
+    {"q": "how do I know a problem can be solved by caching smaller answers", "lecture": "dynamic-programming.vtt", "expect": "overlapping subproblems", "kind": "paraphrase"},
+
+    {"q": "Where are the children of index i stored in a heap?", "lecture": "heaps.srt", "expect": "two i plus one", "kind": "lexical"},
+    {"q": "How do I find the k largest elements with a heap?", "lecture": "heaps.srt", "expect": "k largest", "kind": "lexical"},
+    {"q": "How do I merge k sorted lists?", "lecture": "heaps.srt", "expect": "merge k sorted lists", "kind": "lexical"},
+    {"q": "how can I keep track of the middle value of a stream of numbers", "lecture": "heaps.srt", "expect": "running median", "kind": "paraphrase"},
+    {"q": "which Java collection gives me the smallest item first", "lecture": "heaps.srt", "expect": "PriorityQueue", "kind": "paraphrase"},
+    {"q": "is building it all at once quicker than adding items one at a time", "lecture": "heaps.srt", "expect": "heapify", "kind": "paraphrase"},
+
+    {"q": "How do I find the longest substring without repeating characters?", "lecture": "two-pointers.vtt", "expect": "longest substring", "kind": "lexical"},
+    {"q": "Why move the shorter wall in container with most water?", "lecture": "two-pointers.vtt", "expect": "shorter wall", "kind": "lexical"},
+    {"q": "How do I avoid duplicate triples in three sum?", "lecture": "two-pointers.vtt", "expect": "same triple", "kind": "lexical"},
+    {"q": "how can I tell if a linked list loops back on itself", "lecture": "two-pointers.vtt", "expect": "Fast and slow pointers", "kind": "paraphrase"},
+    {"q": "why is this linear when my code has a loop inside a loop", "lecture": "two-pointers.vtt", "expect": "only ever moves forward", "kind": "paraphrase"},
+
+    {"q": "What happens when two keys collide in a hash map?", "lecture": "hashing.srt", "expect": "collision", "kind": "lexical"},
+    {"q": "How do I group anagrams?", "lecture": "hashing.srt", "expect": "group anagrams", "kind": "lexical"},
+    {"q": "Why must I override hashCode when I override equals?", "lecture": "hashing.srt", "expect": "override hashCode", "kind": "lexical"},
+    {"q": "what happens when the table fills up", "lecture": "hashing.srt", "expect": "load factor", "kind": "paraphrase"},
+    {"q": "how do I build a cache that evicts the entry nobody used for longest", "lecture": "hashing.srt", "expect": "least recently used", "kind": "paraphrase"},
+    {"q": "find two numbers in an unsorted array that add up to the target, in one pass", "lecture": "hashing.srt", "expect": "target minus that number", "kind": "paraphrase"}
+  ]
+}

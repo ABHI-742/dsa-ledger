@@ -4,13 +4,17 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 import com.abhi.dsaledger.ai.EmbeddingClient;
+import com.abhi.dsaledger.ai.HashingEmbeddingClient;
 import com.abhi.dsaledger.ai.LlmClient;
 import com.abhi.dsaledger.config.DsaLedgerProperties;
-import com.abhi.dsaledger.rag.ChunkStore.Hit;
+import com.abhi.dsaledger.jobs.JobQueue;
+import com.abhi.dsaledger.rag.HybridRetriever.Hit;
 import com.abhi.dsaledger.rag.TranscriptChunker.Chunk;
 import com.abhi.dsaledger.web.ApiException;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -21,25 +25,25 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Lecture Q&amp;A: transcripts are parsed into timed cues, chunked, embedded and stored in pgvector.
- * A question is embedded the same way, the nearest chunks are retrieved, and either the configured LLM
- * answers from them with [S#] citations, or (no LLM) the best-matching sentences are returned verbatim.
+ * Lecture Q&amp;A. Ingest is split in two: {@link #submit} validates and stores the transcript, and
+ * {@link #process} (run by a background job) parses, chunks, embeds and indexes it. Questions go through
+ * {@link HybridRetriever}; the configured LLM then answers with [S#] citations, or without an LLM the
+ * best-matching sentences are quoted.
  */
 @Service
 public class LectureService {
 
     public record Source(int n, long lectureId, String title, int startSeconds, String timestamp, String link,
-                         double score, String excerpt) {
+                         double score, Double similarity, String excerpt) {
     }
 
-    public record Answer(String answer, String mode, String provider, List<Source> sources) {
+    public record Answer(String answer, String mode, String retrieval, String provider, List<Source> sources) {
     }
 
-    public record Ingested(long lectureId, int cues, int chunks, String embedding) {
+    public record Processed(long lectureId, int cues, int chunks, String embedding) {
     }
 
     static final int COLUMN_DIMENSIONS = 384;
-    private static final int EMBED_BATCH = 64;
     private static final String SYSTEM_PROMPT = """
         You answer questions about data-structures-and-algorithms lectures.
         Use only the numbered transcript excerpts you are given. Cite them inline as [S1], [S2].
@@ -50,14 +54,18 @@ public class LectureService {
     private final LectureRepository lectures;
     private final ChunkStore chunks;
     private final EmbeddingClient embeddings;
+    private final HybridRetriever retriever;
     private final LlmClient llm;
     private final TranscriptChunker chunker;
     private final MeterRegistry meters;
     private final int defaultTopK;
+    private final HybridRetriever.Mode mode;
     private final TransactionTemplate tx;
+    private final JobQueue jobs;
+    private final int maxAttempts;
 
     public LectureService(LectureRepository lectures, ChunkStore chunks, EmbeddingClient embeddings, LlmClient llm,
-                          DsaLedgerProperties props, MeterRegistry meters, TransactionTemplate tx) {
+                          DsaLedgerProperties props, MeterRegistry meters, TransactionTemplate tx, JobQueue jobs) {
         if (embeddings.dimensions() != COLUMN_DIMENSIONS) {
             throw new IllegalStateException("embedding dimensions must be " + COLUMN_DIMENSIONS
                 + " to match lecture_chunk.embedding, got " + embeddings.dimensions());
@@ -65,66 +73,143 @@ public class LectureService {
         this.lectures = lectures;
         this.chunks = chunks;
         this.embeddings = embeddings;
+        this.retriever = new HybridRetriever(chunks, embeddings);
         this.llm = llm;
         this.chunker = new TranscriptChunker(props.rag().chunkTargetChars(), props.rag().chunkOverlapChars());
         this.meters = meters;
         this.defaultTopK = props.rag().topK();
+        this.mode = HybridRetriever.Mode.valueOf(props.rag().retrieval().toUpperCase(Locale.ROOT));
         this.tx = tx;
+        this.jobs = jobs;
+        this.maxAttempts = props.jobs().maxAttempts();
     }
 
-    /** Embeds first (possibly a remote call), then writes the lecture and its chunks in one short transaction. */
-    public Ingested ingest(String title, String videoUrl, Set<String> topics, String transcript) {
-        List<TranscriptParser.Cue> cues = TranscriptParser.parse(transcript);
-        if (cues.isEmpty()) {
+    public record Submitted(long lectureId, long jobId, String status) {
+    }
+
+    /**
+     * Validates the transcript up front (so bad input is a 400, not a failed job), then stores the lecture,
+     * its transcript and its indexing job in one transaction: there is never a lecture without a job to
+     * index it, nor a job pointing at a lecture that was rolled back.
+     */
+    public Submitted submit(String title, String videoUrl, Set<String> topics, String transcript) {
+        if (TranscriptParser.parse(transcript).isEmpty()) {
             throw ApiException.badRequest("transcript has no text");
         }
-        List<Chunk> parts = chunker.chunk(cues);
-        List<float[]> vectors = new ArrayList<>(parts.size());
-        for (int i = 0; i < parts.size(); i += EMBED_BATCH) {
-            List<String> batch = parts.subList(i, Math.min(parts.size(), i + EMBED_BATCH)).stream()
-                .map(Chunk::text).toList();
-            vectors.addAll(embeddings.embed(batch));
-        }
-        Lecture lecture = tx.execute(status -> {
+        return tx.execute(s -> {
             Lecture saved = lectures.save(new Lecture(title, videoUrl, topics));
-            chunks.insertAll(saved.getId(), parts, vectors);
-            return saved;
+            chunks.saveTranscript(saved.getId(), transcript);
+            long jobId = enqueueIndex(saved.getId());
+            return new Submitted(saved.getId(), jobId, saved.getStatus().name());
+        });
+    }
+
+    /**
+     * Queues re-indexing for every lecture embedded with a different model than the current one (after
+     * switching EMBEDDING_PROVIDER). Lectures stay READY and answer from their old chunks until the swap.
+     */
+    public record Reindex(String embeddingModel, List<Long> queued, List<Long> skippedNoTranscript) {
+    }
+
+    public Reindex reindexStale() {
+        List<Long> queued = new ArrayList<>();
+        List<Long> skipped = new ArrayList<>();
+        for (Lecture l : lectures.findAll()) {
+            if (embeddings.name().equals(l.getEmbeddingModel())) {
+                continue;
+            }
+            // Lectures added before transcripts were stored cannot be rebuilt; they keep their old chunks.
+            if (chunks.hasTranscript(l.getId())) {
+                enqueueIndex(l.getId());
+                queued.add(l.getId());
+            } else {
+                skipped.add(l.getId());
+            }
+        }
+        return new Reindex(embeddings.name(), queued, skipped);
+    }
+
+    private long enqueueIndex(long lectureId) {
+        return jobs.enqueue(LectureIndexJob.TYPE, Map.of("lectureId", lectureId), null,
+            LectureIndexJob.TYPE + ":" + lectureId, maxAttempts);
+    }
+
+    /**
+     * (Re)builds a lecture's chunks with the current embedder. Embedding happens outside a transaction;
+     * the old chunks are swapped for the new ones atomically, so questions never see a half-indexed lecture.
+     */
+    public Processed process(long lectureId) {
+        String transcript = chunks.loadTranscript(lectureId).orElseThrow(() -> lectures.existsById(lectureId)
+            ? ApiException.badRequest("lecture " + lectureId + " has no stored transcript; add it again to re-index")
+            : ApiException.notFound("lecture"));
+        List<TranscriptParser.Cue> cues = TranscriptParser.parse(transcript);
+        List<Chunk> parts = chunker.chunk(cues);
+        List<float[]> vectors = embeddings.embed(parts.stream().map(Chunk::text).toList());
+        tx.executeWithoutResult(s -> {
+            Lecture l = lectures.findById(lectureId).orElseThrow(() -> ApiException.notFound("lecture"));
+            chunks.deleteForLecture(lectureId);
+            chunks.insertAll(lectureId, parts, vectors);
+            l.markReady(embeddings.name());
         });
         meters.counter("dsaledger.rag.chunks_ingested").increment(parts.size());
-        log.info("Ingested lecture {} '{}': {} cues, {} chunks", lecture.getId(), title, cues.size(), parts.size());
-        return new Ingested(lecture.getId(), cues.size(), parts.size(), embeddings.name());
+        log.info("Indexed lecture {}: {} cues, {} chunks with {}", lectureId, cues.size(), parts.size(),
+            embeddings.name());
+        return new Processed(lectureId, cues.size(), parts.size(), embeddings.name());
+    }
+
+    /** Called when indexing is given up on. A lecture that already has chunks keeps serving them. */
+    public void markFailed(long lectureId, String error) {
+        tx.executeWithoutResult(s -> lectures.findById(lectureId).ifPresent(l -> {
+            if (chunks.countForLecture(lectureId) > 0) {
+                l.recordReindexError(error);
+            } else {
+                l.markFailed(error);
+            }
+        }));
     }
 
     public Answer ask(String question, Long lectureId, Integer topK) {
         if (lectureId != null && !lectures.existsById(lectureId)) {
             throw ApiException.notFound("lecture");
         }
-        int k = topK == null ? defaultTopK : topK;
-        Timer.Sample sample = Timer.start(meters);
-        float[] q = embeddings.embed(List.of(question)).get(0);
-        if (isZero(q)) {
+        if (HashingEmbeddingClient.tokens(question).isEmpty()) {
             throw ApiException.badRequest("question has no searchable words");
         }
-        List<Hit> hits = chunks.search(q, k, lectureId);
+        int k = topK == null ? defaultTopK : topK;
+        Timer.Sample sample = Timer.start(meters);
+        float[] q = mode == HybridRetriever.Mode.TEXT ? null : embeddings.embed(List.of(question)).get(0);
+        List<Hit> hits = retriever.retrieve(question, q, k, lectureId == null ? null : List.of(lectureId), mode);
         List<Source> sources = new ArrayList<>();
         for (int i = 0; i < hits.size(); i++) {
-            Hit h = hits.get(i);
-            sources.add(new Source(i + 1, h.lectureId(), h.title(), h.startSeconds(),
-                TranscriptParser.formatTimestamp(h.startSeconds()), link(h.videoUrl(), h.startSeconds()),
-                Math.round(h.score() * 1000) / 1000.0, h.content()));
+            ChunkStore.StoredChunk c = hits.get(i).chunk();
+            Double sim = hits.get(i).similarity();
+            sources.add(new Source(i + 1, c.lectureId(), c.title(), c.startSeconds(),
+                TranscriptParser.formatTimestamp(c.startSeconds()), link(c.videoUrl(), c.startSeconds()),
+                round(hits.get(i).score(), 4), sim == null ? null : round(sim, 3), c.content()));
         }
 
+        String retrieval = mode.name().toLowerCase(Locale.ROOT);
         Answer answer;
         if (hits.isEmpty()) {
-            answer = new Answer("No lecture transcripts have been added yet.", "empty", llm.name(), List.of());
+            answer = new Answer("No indexed lecture passage matches this question.", "empty", retrieval, llm.name(),
+                List.of());
         } else if (llm.enabled()) {
-            answer = new Answer(llm.complete(SYSTEM_PROMPT, prompt(question, sources)), "generated", llm.name(),
-                sources);
+            answer = new Answer(llm.complete(SYSTEM_PROMPT, prompt(question, sources)), "generated", retrieval,
+                llm.name(), sources);
         } else {
-            answer = new Answer(extractive(question, sources), "extractive", llm.name(), sources);
+            answer = new Answer(extractive(question, sources), "extractive", retrieval, llm.name(), sources);
         }
         sample.stop(meters.timer("dsaledger.rag.ask", "mode", answer.mode()));
         return answer;
+    }
+
+    public String embeddingModel() {
+        return embeddings.name();
+    }
+
+    private static double round(double v, int places) {
+        double f = Math.pow(10, places);
+        return Math.round(v * f) / f;
     }
 
     static String prompt(String question, List<Source> sources) {
@@ -151,8 +236,8 @@ public class LectureService {
                     continue;
                 }
                 long overlap = w.stream().filter(qWords::contains).count();
-                // Light preference for the higher-ranked source when overlap ties.
-                scored.add(new Scored(s.n(), order++, sentence.trim(), overlap + s.score() * 0.1));
+                // Earlier (better-ranked) sources win ties.
+                scored.add(new Scored(s.n(), order++, sentence.trim(), overlap - s.n() * 0.01));
             }
         }
         // Overlapping chunks repeat sentences; keep each sentence once.
@@ -171,7 +256,7 @@ public class LectureService {
 
     private static Set<String> words(String text) {
         Set<String> out = new HashSet<>();
-        for (String t : text.toLowerCase(java.util.Locale.ROOT).split("[^a-z0-9]+")) {
+        for (String t : text.toLowerCase(Locale.ROOT).split("[^a-z0-9]+")) {
             if (t.length() > 2) {
                 out.add(t);
             }
@@ -187,14 +272,5 @@ public class LectureService {
             return videoUrl + (videoUrl.contains("?") ? "&" : "?") + "t=" + seconds + "s";
         }
         return videoUrl + "#t=" + seconds;
-    }
-
-    private static boolean isZero(float[] v) {
-        for (float x : v) {
-            if (x != 0f) {
-                return false;
-            }
-        }
-        return true;
     }
 }

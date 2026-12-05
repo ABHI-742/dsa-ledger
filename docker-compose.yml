@@ -15,10 +15,27 @@ services:
       timeout: 3s
       retries: 20
 
+  redis:
+    image: redis:7-alpine
+    # The leaderboard index and rate-limit state are rebuilt or short-lived, so no persistence is needed.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    ports:
+      - "16686:16686" # UI: http://localhost:16686
+
   app:
     build: .
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     ports:
       - "8080:8080"
@@ -26,17 +43,23 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/dsaledger
       DB_USER: dsaledger
       DB_PASSWORD: dsaledger
+      REDIS_HOST: redis
       # Local-only defaults. Override them in a .env file next to this one.
       JWT_SECRET: ${JWT_SECRET:-compose-local-secret-change-me-0123456789}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me-admin}
       LEETCODE_SYNC_ENABLED: ${LEETCODE_SYNC_ENABLED:-false}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      # Every request traced locally; production would sample (TRACING_SAMPLE_PROBABILITY, default 0.1).
+      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+      TRACING_SAMPLE_PROBABILITY: ${TRACING_SAMPLE_PROBABILITY:-1.0}
       # Offline by default. To use a real model, set e.g. LLM_PROVIDER=anthropic, LLM_MODEL, LLM_API_KEY.
       LLM_PROVIDER: ${LLM_PROVIDER:-none}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-hashing}
+      # onnx = local MiniLM baked into the image. hashing = no model; openai = remote embeddings.
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-onnx}
       EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-https://api.openai.com/v1}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}

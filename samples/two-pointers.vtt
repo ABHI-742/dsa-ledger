@@ -1,0 +1,30 @@
+WEBVTT
+
+NOTE Sample lecture transcript written for dsa-ledger demos and retrieval evaluation.
+
+00:00:00.000 --> 00:00:08.000
+Two pointers and sliding windows turn many quadratic scans into a single linear pass.
+
+00:00:08.000 --> 00:00:17.000
+On a sorted array, put one pointer at each end. If the pair sums to too little, move the left pointer right. If too much, move the right pointer left.
+
+00:00:17.000 --> 00:00:26.000
+Three sum fixes one element and runs the two pointer search on the rest. Skip equal neighbours so the same triple is not reported twice.
+
+00:00:26.000 --> 00:00:35.000
+For container with most water, always move the shorter wall inward, because keeping it can never produce a larger area.
+
+00:00:35.000 --> 00:00:44.000
+A sliding window keeps a range between a left and a right index. Grow the right side, and shrink from the left while the window breaks the rule.
+
+00:00:44.000 --> 00:00:53.000
+For the longest substring without repeating characters, track the last position of each character and jump the left edge past any repeat.
+
+00:00:53.000 --> 00:01:02.000
+Minimum window substring uses counts: expand until every required character is covered, then shrink to find the smallest valid window.
+
+00:01:02.000 --> 00:01:11.000
+Fast and slow pointers detect a cycle in a linked list. If the fast pointer ever meets the slow one, there is a loop.
+
+00:01:11.000 --> 00:01:19.000
+Each pointer only ever moves forward, so the total work is linear even though there are nested loops in the code.

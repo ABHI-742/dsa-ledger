@@ -63,15 +63,15 @@ public class LeetCodeGraphQlClient implements LeetCodeClient {
             throw new LeetCodeException("LeetCode request failed: " + e.getMessage(), e);
         }
         if (body == null) {
-            throw new LeetCodeException("LeetCode returned an empty body");
+            throw new LeetCodeException("LeetCode returned an empty body", true);
         }
         JsonNode errors = body.path("errors");
         if (errors.isArray() && !errors.isEmpty()) {
-            throw new LeetCodeException("LeetCode: " + errors.get(0).path("message").asText("unknown error"));
+            throw new LeetCodeException("LeetCode: " + errors.get(0).path("message").asText("unknown error"), false);
         }
         JsonNode list = body.path("data").path("recentAcSubmissionList");
         if (!list.isArray()) {
-            throw new LeetCodeException("LeetCode: no submission list for user '" + username + "'");
+            throw new LeetCodeException("LeetCode: no submission list for user '" + username + "'", false);
         }
         return java.util.stream.StreamSupport.stream(list.spliterator(), false)
             .map(n -> new AcceptedSubmission(n.path("titleSlug").asText(), n.path("title").asText(),

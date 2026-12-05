@@ -1,0 +1,35 @@
+1
+00:00:00,000 --> 00:00:08,000
+A hash map stores key value pairs and finds a key in expected constant time by turning the key into an array index.
+
+2
+00:00:08,000 --> 00:00:16,000
+The hash function maps a key to a bucket. Two different keys landing in the same bucket is called a collision.
+
+3
+00:00:16,000 --> 00:00:25,000
+Separate chaining keeps a small list in each bucket. Open addressing instead probes the next free slot in the array.
+
+4
+00:00:25,000 --> 00:00:34,000
+When the table gets too full, measured by the load factor, it doubles in size and every entry is rehashed. Averaged out, inserts stay constant time.
+
+5
+00:00:34,000 --> 00:00:43,000
+In Java, if you override equals you must also override hashCode, or equal objects can end up in different buckets and lookups fail.
+
+6
+00:00:43,000 --> 00:00:52,000
+Two sum is the standard example: for each number, check whether target minus that number is already in the map, then add the number.
+
+7
+00:00:52,000 --> 00:01:01,000
+To group anagrams, use the sorted letters of each word as the key, so every anagram lands in the same list.
+
+8
+00:01:01,000 --> 00:01:10,000
+A hash set answers membership questions, like whether an array contains a duplicate, in a single pass.
+
+9
+00:01:10,000 --> 00:01:19,000
+An LRU cache combines a hash map with a doubly linked list so both lookup and eviction of the least recently used entry take constant time.

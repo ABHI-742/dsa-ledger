@@ -61,7 +61,6 @@ public class CohortController {
         } while (cohorts.existsByJoinCode(code));
         Cohort c = cohorts.save(new Cohort(body.name().trim(), code, me));
         cohorts.addMember(c.getId(), me);
-        leaderboard.evictAll();
         return view(c, me);
     }
 
@@ -79,8 +78,7 @@ public class CohortController {
         Cohort c = cohorts.findByJoinCode(body.code().trim().toUpperCase())
             .orElseThrow(() -> ApiException.notFound("cohort"));
         if (cohorts.addMember(c.getId(), me) > 0) {
-            leaderboard.evictAll();
-        }
+            }
         return view(c, me);
     }
 
@@ -89,8 +87,7 @@ public class CohortController {
     @Transactional
     public void leave(@PathVariable long id, @AuthenticationPrincipal Jwt jwt) {
         if (cohorts.removeMember(id, CurrentUser.id(jwt)) > 0) {
-            leaderboard.evictAll();
-        }
+            }
     }
 
     @GetMapping("/{id}/leaderboard")

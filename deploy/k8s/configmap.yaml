@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsa-ledger
+data:
+  DB_URL: jdbc:postgresql://postgres.example.internal:5432/dsaledger?sslmode=require
+  REDIS_HOST: redis.example.internal
+  EMBEDDING_PROVIDER: onnx
+  # Leave headroom: each pod runs ONNX inference on job workers as well as serving requests.
+  EMBEDDING_THREADS: "2"
+  JOBS_CONCURRENCY: "4"
+  LEETCODE_SYNC_ENABLED: "true"
+  LLM_PROVIDER: none
+  TRACING_SAMPLE_PROBABILITY: "0.1"
+  MANAGEMENT_OTLP_TRACING_ENDPOINT: http://otel-collector.observability:4318/v1/traces

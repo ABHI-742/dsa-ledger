@@ -1,21 +1,33 @@
 package com.abhi.dsaledger.leaderboard;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
-import java.util.stream.Collectors;
+import java.util.Map;
+import java.util.Set;
 
-import com.abhi.dsaledger.problem.Problem;
-import org.springframework.cache.annotation.CacheEvict;
-import org.springframework.cache.annotation.Cacheable;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ZSetOperations.TypedTuple;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 /**
- * Score = sum of difficulty points over solved problems (Easy 1, Medium 3, Hard 5). Ties share a rank
- * and are listed by who reached the score first. Results are cached for 30 s and evicted on any change
- * to solves or the catalog.
+ * Leaderboard reads. Score = Easy 1, Medium 3, Hard 5 per solve; equal points share a rank (1, 2, 2, 4) and
+ * are listed by who reached the score first.
+ *
+ * <ul>
+ *   <li>Global top N and "my rank" come from the Redis sorted set: O(log n + N) and O(log n).</li>
+ *   <li>If Redis fails, both fall back to user_score in Postgres (an index scan for top N; a count over
+ *       the score index for a rank). Responses say which source served them.</li>
+ *   <li>Cohort boards are bounded by cohort size and always come from Postgres.</li>
+ * </ul>
  */
 @Service
 public class LeaderboardService {
@@ -23,58 +35,115 @@ public class LeaderboardService {
     public record Entry(int rank, String username, int score, int easy, int medium, int hard, Instant lastSolvedAt) {
     }
 
-    private static final String POINTS = Arrays.stream(Problem.Difficulty.values())
-        .map(d -> "WHEN '" + d.name() + "' THEN " + d.points)
-        .collect(Collectors.joining(" ", "CASE p.difficulty ", " END"));
+    public record Board(String source, List<Entry> entries) {
+    }
 
-    private static final String SQL = """
-        SELECT u.username,
-               sum(%s) AS score,
-               count(*) FILTER (WHERE p.difficulty = 'EASY')   AS easy,
-               count(*) FILTER (WHERE p.difficulty = 'MEDIUM') AS medium,
-               count(*) FILTER (WHERE p.difficulty = 'HARD')   AS hard,
-               max(s.solved_at) AS last_solved
-        FROM app_user u
-        JOIN solved_problem s ON s.user_id = u.id
-        JOIN problem p ON p.id = s.problem_id
-        %s
-        GROUP BY u.id, u.username
-        ORDER BY score DESC, last_solved ASC, u.username
-        LIMIT ?
+    public record MyRank(String source, Integer rank, int score, long ranked) {
+    }
+
+    private static final Logger log = LoggerFactory.getLogger(LeaderboardService.class);
+
+    private static final String ROW = """
+        SELECT u.id, u.username, s.score, s.easy, s.medium, s.hard, s.last_solved_at
+        FROM user_score s JOIN app_user u ON u.id = s.user_id
         """;
+    private static final String ORDER = " ORDER BY s.score DESC, s.last_solved_at ASC, s.user_id ASC";
 
     private final JdbcTemplate jdbc;
+    private final StringRedisTemplate redis;
+    private final MeterRegistry meters;
 
-    public LeaderboardService(JdbcTemplate jdbc) {
+    public LeaderboardService(JdbcTemplate jdbc, StringRedisTemplate redis, MeterRegistry meters) {
         this.jdbc = jdbc;
+        this.redis = redis;
+        this.meters = meters;
     }
 
-    @Cacheable(cacheNames = "leaderboard", key = "'global:' + #limit")
-    public List<Entry> global(int limit) {
-        return query(SQL.formatted(POINTS, ""), limit);
+    public Board global(int limit) {
+        try {
+            Set<TypedTuple<String>> top = redis.opsForZSet().reverseRangeWithScores(LeaderboardIndex.KEY, 0, limit - 1);
+            if (top == null) {
+                throw new IllegalStateException("null reply");
+            }
+            List<Long> ids = top.stream().map(t -> Long.parseLong(t.getValue())).toList();
+            Map<Long, Entry> rows = rowsFor(ids);
+            List<Entry> ordered = new ArrayList<>(ids.size());
+            for (Long id : ids) {
+                Entry e = rows.get(id);
+                if (e != null) { // user deleted since the index was written
+                    ordered.add(e);
+                }
+            }
+            return new Board("redis", rank(ordered));
+        } catch (RuntimeException e) {
+            fallback("global", e);
+            return new Board("postgres", rank(jdbc.query(ROW + ORDER + " LIMIT ?", LeaderboardService::entry, limit)));
+        }
     }
 
-    @Cacheable(cacheNames = "leaderboard", key = "'cohort:' + #cohortId + ':' + #limit")
+    public MyRank myRank(long userId) {
+        Integer score = jdbc.query("SELECT score FROM user_score WHERE user_id = ?", (rs, i) -> rs.getInt(1), userId)
+            .stream().findFirst().orElse(null);
+        try {
+            Long total = redis.opsForZSet().zCard(LeaderboardIndex.KEY);
+            if (score == null) {
+                return new MyRank("redis", null, 0, total == null ? 0 : total);
+            }
+            // Everyone with more points is ahead; equal points share the rank.
+            Long ahead = redis.opsForZSet().count(LeaderboardIndex.KEY, (score + 1) * LeaderboardIndex.BUCKET,
+                Double.POSITIVE_INFINITY);
+            return new MyRank("redis", (int) (ahead == null ? 0 : ahead) + 1, score, total == null ? 0 : total);
+        } catch (RuntimeException e) {
+            fallback("rank", e);
+            long total = count("SELECT count(*) FROM user_score");
+            if (score == null) {
+                return new MyRank("postgres", null, 0, total);
+            }
+            long ahead = count("SELECT count(*) FROM user_score WHERE score > ?", score);
+            return new MyRank("postgres", (int) ahead + 1, score, total);
+        }
+    }
+
     public List<Entry> cohort(long cohortId, int limit) {
-        String join = "JOIN cohort_member cm ON cm.user_id = u.id AND cm.cohort_id = ?";
-        return query(SQL.formatted(POINTS, join), cohortId, limit);
+        return rank(jdbc.query(ROW + " JOIN cohort_member cm ON cm.user_id = s.user_id AND cm.cohort_id = ?" + ORDER
+            + " LIMIT ?", LeaderboardService::entry, cohortId, limit));
     }
 
-    @CacheEvict(cacheNames = "leaderboard", allEntries = true)
-    public void evictAll() {
+    private Map<Long, Entry> rowsFor(List<Long> ids) {
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, Entry> out = new HashMap<>();
+        String in = String.join(",", Collections.nCopies(ids.size(), "?"));
+        jdbc.query(ROW + " WHERE s.user_id IN (" + in + ")", rs -> {
+            out.put(rs.getLong(1), entry(rs, 0));
+        }, ids.toArray());
+        return out;
     }
 
-    private List<Entry> query(String sql, Object... args) {
-        List<Entry> raw = jdbc.query(sql, (rs, i) -> new Entry(0, rs.getString("username"), rs.getInt("score"),
-            rs.getInt("easy"), rs.getInt("medium"), rs.getInt("hard"),
-            rs.getTimestamp("last_solved").toInstant()), args);
-        // Standard competition ranking: 1, 2, 2, 4.
-        List<Entry> ranked = new ArrayList<>(raw.size());
-        for (int i = 0; i < raw.size(); i++) {
-            Entry e = raw.get(i);
-            int rank = i > 0 && raw.get(i - 1).score() == e.score() ? ranked.get(i - 1).rank() : i + 1;
+    private static Entry entry(ResultSet rs, int i) throws SQLException {
+        return new Entry(0, rs.getString(2), rs.getInt(3), rs.getInt(4), rs.getInt(5), rs.getInt(6),
+            rs.getTimestamp(7).toInstant());
+    }
+
+    /** Standard competition ranking over an already ordered list: 1, 2, 2, 4. */
+    static List<Entry> rank(List<Entry> ordered) {
+        List<Entry> ranked = new ArrayList<>(ordered.size());
+        for (int i = 0; i < ordered.size(); i++) {
+            Entry e = ordered.get(i);
+            int rank = i > 0 && ordered.get(i - 1).score() == e.score() ? ranked.get(i - 1).rank() : i + 1;
             ranked.add(new Entry(rank, e.username(), e.score(), e.easy(), e.medium(), e.hard(), e.lastSolvedAt()));
         }
         return List.copyOf(ranked);
+    }
+
+    private long count(String sql, Object... args) {
+        Long n = jdbc.queryForObject(sql, Long.class, args);
+        return n == null ? 0 : n;
+    }
+
+    private void fallback(String op, RuntimeException e) {
+        meters.counter("dsaledger.leaderboard.redis_fallbacks", "op", op).increment();
+        log.warn("Leaderboard {} served from Postgres, Redis failed: {}", op, e.getMessage());
     }
 }

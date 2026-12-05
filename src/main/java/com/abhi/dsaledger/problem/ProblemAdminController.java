@@ -5,7 +5,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
-import com.abhi.dsaledger.leaderboard.LeaderboardService;
+import com.abhi.dsaledger.leaderboard.ScoreService;
 import com.abhi.dsaledger.web.ApiException;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -38,11 +38,11 @@ public class ProblemAdminController {
     }
 
     private final ProblemRepository problems;
-    private final LeaderboardService leaderboard;
+    private final ScoreService scores;
 
-    public ProblemAdminController(ProblemRepository problems, LeaderboardService leaderboard) {
+    public ProblemAdminController(ProblemRepository problems, ScoreService scores) {
         this.problems = problems;
-        this.leaderboard = leaderboard;
+        this.scores = scores;
     }
 
     /** Upserts by slug, so the same file can be imported again after edits. */
@@ -68,8 +68,9 @@ public class ProblemAdminController {
                 updated++;
             }
         }
-        // A difficulty change moves scores.
-        leaderboard.evictAll();
+        // A difficulty change moves scores. Flush first: the recompute is SQL and must see the JPA updates.
+        problems.flush();
+        scores.recomputeAll();
         return new ImportResult(created, updated);
     }
 
@@ -79,6 +80,7 @@ public class ProblemAdminController {
     public void delete(@PathVariable String slug) {
         Problem p = problems.findBySlug(slug).orElseThrow(() -> ApiException.notFound("problem"));
         problems.delete(p);
-        leaderboard.evictAll();
+        problems.flush();
+        scores.recomputeAll();
     }
 }

@@ -56,7 +56,8 @@ class LeetCodeGraphQlClientTest {
                 {"errors":[{"message":"That user does not exist."}],"data":{"recentAcSubmissionList":null}}""",
                 MediaType.APPLICATION_JSON));
         assertThatThrownBy(() -> client.recentAccepted("ghost", 20))
-            .isInstanceOf(LeetCodeException.class).hasMessageContaining("does not exist");
+            .isInstanceOfSatisfying(LeetCodeException.class, e -> org.assertj.core.api.Assertions.assertThat(e.retryable()).isFalse())
+            .hasMessageContaining("does not exist");
     }
 
     @Test
@@ -68,6 +69,7 @@ class LeetCodeGraphQlClientTest {
         server.reset();
         server.expect(requestTo("https://lc.test/graphql")).andRespond(withServerError());
         assertThatThrownBy(() -> client.recentAccepted("x", 20))
-            .isInstanceOf(LeetCodeException.class).hasMessageContaining("request failed");
+            .isInstanceOfSatisfying(LeetCodeException.class, e -> org.assertj.core.api.Assertions.assertThat(e.retryable()).isTrue())
+            .hasMessageContaining("request failed");
     }
 }

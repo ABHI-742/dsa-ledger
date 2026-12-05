@@ -1,0 +1,20 @@
+# kubectl apply -k deploy/k8s   (after creating the secret, see secret.example.yaml)
+# PostgreSQL (with pgvector) and Redis are expected as managed services; point the ConfigMap at them.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: dsa-ledger
+labels:
+  - pairs:
+      app.kubernetes.io/name: dsa-ledger
+    includeSelectors: true
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - deployment.yaml
+  - service.yaml
+  - hpa.yaml
+  - pdb.yaml
+images:
+  - name: dsa-ledger
+    newName: ghcr.io/abhi-742/dsa-ledger
+    newTag: latest

@@ -73,7 +73,7 @@ class ApiFlowIntegrationTest extends IntegrationTestBase {
         mvc.perform(auth(get("/api/problems").param("q", "two sum"), bob))
             .andExpect(jsonPath("$.items[0].solved").value(true));
 
-        JsonNode board = body(mvc.perform(get("/api/leaderboard").param("limit", "200")));
+        JsonNode board = body(mvc.perform(get("/api/leaderboard").param("limit", "200"))).get("entries");
         JsonNode bobRow = row(board, usernameOf(bob));
         JsonNode carolRow = row(board, usernameOf(carol));
         assertThat(bobRow.get("score").asInt()).isEqualTo(5 + 1);
@@ -81,9 +81,9 @@ class ApiFlowIntegrationTest extends IntegrationTestBase {
         assertThat(carolRow.get("score").asInt()).isEqualTo(3);
         assertThat(bobRow.get("rank").asInt()).isLessThan(carolRow.get("rank").asInt());
 
-        // Unmarking evicts the cached board straight away (no waiting for the 30 s TTL).
+        // Unmarking updates the score row and the Redis index straight away.
         mvc.perform(auth(delete("/api/me/solved/median-of-two-sorted-arrays"), bob)).andExpect(status().isNoContent());
-        board = body(mvc.perform(get("/api/leaderboard").param("limit", "200")));
+        board = body(mvc.perform(get("/api/leaderboard").param("limit", "200"))).get("entries");
         assertThat(row(board, usernameOf(bob)).get("score").asInt()).isEqualTo(1);
 
         mvc.perform(auth(get("/api/me/solved"), bob)).andExpect(jsonPath("$[0].slug").value("two-sum"))

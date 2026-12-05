@@ -14,12 +14,21 @@ spring:
       hibernate.default_batch_fetch_size: 100
   flyway:
     enabled: true
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 500ms
   threads:
     virtual:
       enabled: true
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
 
 server:
   shutdown: graceful
+  # Behind a proxy or ingress, take the client IP from X-Forwarded-For (only from private-range proxies).
+  forward-headers-strategy: native
 
 management:
   endpoints:
@@ -30,6 +39,10 @@ management:
     health:
       probes:
         enabled: true
+  # Spans export over OTLP only when MANAGEMENT_OTLP_TRACING_ENDPOINT is set (Compose points it at Jaeger).
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_PROBABILITY:0.1}
   metrics:
     distribution:
       percentiles-histogram:
@@ -48,7 +61,9 @@ dsaledger:
   jwt:
     # 32+ bytes. The default is for local runs only; Compose and real deployments set JWT_SECRET.
     secret: ${JWT_SECRET:local-dev-secret-change-me-0123456789abcdef}
-    ttl: PT12H
+    # Short-lived access tokens; clients renew them with the rotating refresh token.
+    ttl: ${JWT_TTL:PT15M}
+    refresh-ttl: ${JWT_REFRESH_TTL:P14D}
   admin:
     # Created at startup when both are set and the user does not exist yet.
     username: ${ADMIN_USERNAME:}
@@ -62,10 +77,15 @@ dsaledger:
     chunk-target-chars: 600
     chunk-overlap-chars: 120
     top-k: 4
+    # hybrid (vector + full text, fused with RRF) | vector | text
+    retrieval: ${RAG_RETRIEVAL:hybrid}
   embedding:
-    # hashing (offline, default) | openai (any OpenAI-compatible /v1/embeddings endpoint)
-    provider: ${EMBEDDING_PROVIDER:hashing}
+    # onnx (local all-MiniLM-L6-v2, default) | hashing (lexical, no model) | openai (any OpenAI-compatible /embeddings)
+    provider: ${EMBEDDING_PROVIDER:onnx}
     dimensions: 384
+    model-dir: ${EMBEDDING_MODEL_DIR:${user.home}/.cache/dsa-ledger/models/all-MiniLM-L6-v2}
+    max-tokens: 256
+    threads: ${EMBEDDING_THREADS:0}
     base-url: ${EMBEDDING_BASE_URL:https://api.openai.com/v1}
     api-key: ${EMBEDDING_API_KEY:}
     model: ${EMBEDDING_MODEL:text-embedding-3-small}
@@ -77,3 +97,18 @@ dsaledger:
     model: ${LLM_MODEL:}
     max-tokens: 600
     timeout: PT30S
+  jobs:
+    # Every instance runs a worker; SKIP LOCKED keeps them from taking the same job.
+    enabled: ${JOBS_ENABLED:true}
+    poll-interval: PT0.5S
+    concurrency: ${JOBS_CONCURRENCY:4}
+    lease: PT5M
+    max-attempts: 5
+    backoff-base: PT5S
+    backoff-max: PT10M
+  rate-limit:
+    enabled: ${RATE_LIMIT_ENABLED:true}
+    auth-per-minute: 10
+    auth-burst: 10
+    ask-per-minute: 30
+    ask-burst: 10
