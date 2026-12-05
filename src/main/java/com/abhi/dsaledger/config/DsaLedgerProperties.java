@@ -3,6 +3,7 @@ package com.abhi.dsaledger.config;
 import java.time.Duration;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
 @ConfigurationProperties("dsaledger")
 public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag rag, Embedding embedding, Llm llm,
@@ -71,8 +72,12 @@ public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag r
                        Duration backoffBase, Duration backoffMax) {
     }
 
-    /** Per minute, with a burst allowance. Auth endpoints are keyed by client IP, questions by user. */
-    public record RateLimit(boolean enabled, int authPerMinute, int authBurst, int askPerMinute, int askBurst) {
+    /**
+     * Per minute, with a burst allowance. Auth and refresh are keyed by client IP, questions by user. Refresh has
+     * its own, larger allowance: every page load refreshes, and a 256-bit token cannot be guessed anyway.
+     */
+    public record RateLimit(boolean enabled, int authPerMinute, int authBurst, int askPerMinute, int askBurst,
+                            @DefaultValue("60") int refreshPerMinute, @DefaultValue("20") int refreshBurst) {
     }
 
     public record Llm(String provider, String baseUrl, String apiKey, String model, int maxTokens, Duration timeout) {

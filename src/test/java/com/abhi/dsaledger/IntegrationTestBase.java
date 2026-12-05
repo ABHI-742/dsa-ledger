@@ -39,6 +39,7 @@ import org.testcontainers.utility.DockerImageName;
 @SpringBootTest(properties = {
     "dsaledger.rate-limit.auth-per-minute=100000", "dsaledger.rate-limit.auth-burst=100000",
     "dsaledger.rate-limit.ask-per-minute=100000", "dsaledger.rate-limit.ask-burst=100000",
+    "dsaledger.rate-limit.refresh-per-minute=100000", "dsaledger.rate-limit.refresh-burst=100000",
     // bcrypt's minimum cost keeps the hundreds of test sign-ups fast; production uses 12
     "dsaledger.password.bcrypt-strength=4", "dsaledger.password.allow-low-cost=true",
     // Never call Have I Been Pwned from tests; BreachedPasswordsTest covers the client against a mock server.

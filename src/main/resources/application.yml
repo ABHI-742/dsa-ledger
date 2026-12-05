@@ -83,7 +83,13 @@ dsaledger:
     allow-generated-key: ${JWT_ALLOW_GENERATED_KEY:false}
     # Short-lived access tokens; clients renew them with the rotating refresh token.
     ttl: ${JWT_TTL:PT15M}
+    # Idle limit: a refresh token not used for this long expires.
     refresh-ttl: ${JWT_REFRESH_TTL:P14D}
+  session:
+    # Absolute limit: a session ends this long after login however often it refreshes.
+    max-age: ${SESSION_MAX_AGE:P30D}
+    # The web page's refresh token lives in an httpOnly cookie; Secure means HTTPS only (localhost counts).
+    cookie-secure: ${SESSION_COOKIE_SECURE:true}
   password:
     # bcrypt | argon2 | pbkdf2 | scrypt. Changing it (or bcrypt-strength) never breaks existing logins:
     # old hashes still verify and are re-hashed with the new setting on each user's next successful login.
@@ -167,3 +173,6 @@ dsaledger:
     auth-burst: 10
     ask-per-minute: 30
     ask-burst: 10
+    # Refresh has its own bucket so page loads and open tabs do not use up the login allowance.
+    refresh-per-minute: 60
+    refresh-burst: 20

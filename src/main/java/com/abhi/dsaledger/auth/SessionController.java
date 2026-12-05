@@ -24,8 +24,9 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/me/sessions")
 public class SessionController {
 
+    /** {@code expiresAt}: when the session ends at the latest (its absolute limit), however often it refreshes. */
     public record SessionView(UUID id, Instant startedAt, Instant lastUsedAt, String ip, String userAgent,
-                              boolean current) {
+                              Instant expiresAt, boolean current) {
     }
 
     public record Ended(int endedSessions) {
@@ -45,7 +46,7 @@ public class SessionController {
     public List<SessionView> list(@AuthenticationPrincipal Jwt jwt) {
         UUID current = currentSession(jwt);
         return refreshTokens.sessions(CurrentUser.id(jwt)).stream()
-            .map(s -> new SessionView(s.id(), s.startedAt(), s.lastUsedAt(), s.ip(), s.userAgent(),
+            .map(s -> new SessionView(s.id(), s.startedAt(), s.lastUsedAt(), s.ip(), s.userAgent(), s.expiresAt(),
                 s.id().equals(current)))
             .toList();
     }

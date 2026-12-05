@@ -1,5 +1,6 @@
 package com.abhi.dsaledger.auth;
 
+import java.time.Instant;
 import java.util.Map;
 
 import com.abhi.dsaledger.audit.SecurityAudit;
@@ -9,7 +10,9 @@ import com.abhi.dsaledger.user.AccountUserDetails;
 import com.abhi.dsaledger.user.AppUser;
 import com.abhi.dsaledger.user.AppUserRepository;
 import com.abhi.dsaledger.web.ApiException;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
@@ -45,15 +48,24 @@ public class AuthController {
     public record LoginRequest(@NotBlank @Size(max = 40) String username, @NotBlank @Size(max = 200) String password) {
     }
 
-    public record RefreshRequest(@NotBlank @Size(max = 100) String refreshToken) {
+    /** The body may be empty for a browser that keeps the refresh token in the cookie ({@link RefreshCookie}). */
+    public record RefreshRequest(@Size(max = 100) String refreshToken) {
     }
 
     /**
      * {@code token} is the short-lived JWT for the Authorization header; {@code expiresIn} is in seconds. When
      * {@code passwordChangeRequired} is true the token works only for changing the password.
+     * {@code refreshToken} is left out for cookie clients; {@code refreshTokenExpiresAt} is when it stops working
+     * if unused, never later than the session's absolute limit.
      */
-    public record TokenResponse(String token, String refreshToken, long expiresIn, String username, String role,
-                                boolean passwordChangeRequired) {
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record TokenResponse(String token, String refreshToken, Instant refreshTokenExpiresAt, long expiresIn,
+                                String username, String role, boolean passwordChangeRequired) {
+
+        TokenResponse withoutRefreshToken() {
+            return new TokenResponse(token, null, refreshTokenExpiresAt, expiresIn, username, role,
+                passwordChangeRequired);
+        }
     }
 
     private final AppUserRepository users;
@@ -63,10 +75,11 @@ public class AuthController {
     private final RefreshTokenService refreshTokens;
     private final SecurityAudit audit;
     private final AccountEmails emails;
+    private final RefreshCookie cookie;
 
     public AuthController(AppUserRepository users, PasswordEncoder passwordEncoder, PasswordAuthenticator authenticator,
                           TokenService tokens, RefreshTokenService refreshTokens, SecurityAudit audit,
-                          AccountEmails emails) {
+                          AccountEmails emails, RefreshCookie cookie) {
         this.users = users;
         this.passwordEncoder = passwordEncoder;
         this.authenticator = authenticator;
@@ -74,12 +87,14 @@ public class AuthController {
         this.refreshTokens = refreshTokens;
         this.audit = audit;
         this.emails = emails;
+        this.cookie = cookie;
     }
 
     @PostMapping("/register")
     @ResponseStatus(HttpStatus.CREATED)
     @Transactional
-    public TokenResponse register(@Valid @RequestBody RegisterRequest req, HttpServletRequest http) {
+    public TokenResponse register(@Valid @RequestBody RegisterRequest req, HttpServletRequest http,
+                                  HttpServletResponse response) {
         if (users.existsByUsernameIgnoreCase(req.username())) {
             throw ApiException.conflict("username already taken");
         }
@@ -98,42 +113,64 @@ public class AuthController {
         }
         audit.record(SecurityEventType.REGISTERED, user.getId(), user.getUsername(),
             Map.of("withEmail", user.getEmail() != null));
-        return start(TokenSubject.of(user), ClientInfo.of(http), refreshTokens, tokens);
+        return cookie.deliver(start(TokenSubject.of(user), ClientInfo.of(http), refreshTokens, tokens), http, response);
     }
 
     @PostMapping("/login")
-    public TokenResponse login(@Valid @RequestBody LoginRequest req, HttpServletRequest http) {
+    public TokenResponse login(@Valid @RequestBody LoginRequest req, HttpServletRequest http,
+                               HttpServletResponse response) {
         // Throws BadCredentialsException for an unknown user or a wrong password alike (401 via the handler),
         // LoginLockedException while the name is locked (429), and re-hashes an outdated stored hash.
         AccountUserDetails account = authenticator.authenticate(req.username(), req.password(), "login");
-        return start(TokenSubject.of(account), ClientInfo.of(http), refreshTokens, tokens);
+        return cookie.deliver(start(TokenSubject.of(account), ClientInfo.of(http), refreshTokens, tokens), http,
+            response);
     }
 
-    /** Swaps a refresh token for a new access token and the next refresh token (the old one stops working). */
+    /**
+     * Swaps a refresh token (from the body, or the cookie for browsers) for a new access token and the next
+     * refresh token; the old one stops working.
+     */
     @PostMapping("/refresh")
     @Transactional(noRollbackFor = ApiException.class)
-    public TokenResponse refresh(@Valid @RequestBody RefreshRequest req, HttpServletRequest http) {
-        RefreshTokenService.Issued next = refreshTokens.rotate(req.refreshToken(), ClientInfo.of(http));
-        AppUser user = users.findById(next.userId())
-            .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "invalid or expired refresh token"));
-        TokenSubject subject = TokenSubject.of(user);
-        return new TokenResponse(tokens.issue(subject, next.familyId()), next.token(), tokens.ttlSeconds(),
-            subject.username(), subject.role(), subject.passwordChangeRequired());
+    public TokenResponse refresh(@Valid @RequestBody(required = false) RefreshRequest req, HttpServletRequest http,
+                                 HttpServletResponse response) {
+        String presented = cookie.resolve(req == null ? null : req.refreshToken(), http)
+            .orElseThrow(AuthController::invalidRefresh);
+        try {
+            RefreshTokenService.Issued next = refreshTokens.rotate(presented, ClientInfo.of(http));
+            AppUser user = users.findById(next.userId()).orElseThrow(AuthController::invalidRefresh);
+            TokenSubject subject = TokenSubject.of(user);
+            return cookie.deliver(new TokenResponse(tokens.issue(subject, next.familyId()), next.token(),
+                next.expiresAt(), tokens.ttlSeconds(), subject.username(), subject.role(),
+                subject.passwordChangeRequired()), http, response);
+        } catch (ApiException e) {
+            if (cookie.wanted(http)) {
+                cookie.clear(response); // a dead cookie is no use to keep sending
+            }
+            throw e;
+        }
     }
 
-    /** Ends this session: its refresh tokens are revoked and its access token stops working. */
+    /** Ends this session: its refresh tokens are revoked, its access token stops working, the cookie is removed. */
     @PostMapping("/logout")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void logout(@Valid @RequestBody RefreshRequest req) {
-        refreshTokens.revoke(req.refreshToken()).ifPresent(s -> audit.record(SecurityEventType.LOGGED_OUT,
-            s.userId(), null, Map.of("session", s.familyId().toString())));
+    public void logout(@Valid @RequestBody(required = false) RefreshRequest req, HttpServletRequest http,
+                       HttpServletResponse response) {
+        cookie.resolve(req == null ? null : req.refreshToken(), http).flatMap(refreshTokens::revoke)
+            .ifPresent(s -> audit.record(SecurityEventType.LOGGED_OUT, s.userId(), null,
+                Map.of("session", s.familyId().toString())));
+        cookie.clear(response);
+    }
+
+    private static ApiException invalidRefresh() {
+        return new ApiException(HttpStatus.UNAUTHORIZED, "invalid or expired refresh token");
     }
 
     /** A new session (refresh-token family) and its first access token. */
     static TokenResponse start(TokenSubject subject, ClientInfo client, RefreshTokenService refreshTokens,
                                TokenService tokens) {
         RefreshTokenService.Issued issued = refreshTokens.issue(subject.userId(), client);
-        return new TokenResponse(tokens.issue(subject, issued.familyId()), issued.token(), tokens.ttlSeconds(),
-            subject.username(), subject.role(), subject.passwordChangeRequired());
+        return new TokenResponse(tokens.issue(subject, issued.familyId()), issued.token(), issued.expiresAt(),
+            tokens.ttlSeconds(), subject.username(), subject.role(), subject.passwordChangeRequired());
     }
 }

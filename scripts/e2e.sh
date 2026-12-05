@@ -103,6 +103,18 @@ curl -sS -o /dev/null -w "replay of the used token -> %{http_code}\n" -X POST "$
 curl -sS -o /dev/null -w "the newer token after the replay (family revoked) -> %{http_code}\n" -X POST "$BASE/api/auth/refresh" \
   -H 'Content-Type: application/json' -d "{\"refreshToken\":\"$R2\"}"
 
+step "Browser session: refresh token in an httpOnly cookie"
+JAR=$(mktemp)
+curl -sS -c "$JAR" -o /dev/null -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' -H 'X-Token-Transport: cookie' \
+  -d "{\"username\":\"maya$SUFFIX\",\"password\":\"quiet-river-stone-42\"}"
+echo "cookie set: $(grep -c dsaledger_refresh "$JAR") (httpOnly: $(grep -c '^#HttpOnly_' "$JAR"))"
+curl -sS -b "$JAR" -c "$JAR" -o /dev/null -w "refresh with the cookie -> %{http_code}\n" -X POST "$BASE/api/auth/refresh" -H 'X-Token-Transport: cookie'
+curl -sS -b "$JAR" -o /dev/null -w "same cookie without the header (cross-site form) -> %{http_code}\n" -X POST "$BASE/api/auth/refresh"
+curl -sS -b "$JAR" -o /dev/null -w "same cookie from another origin -> %{http_code}\n" -X POST "$BASE/api/auth/refresh" \
+  -H 'X-Token-Transport: cookie' -H 'Origin: https://evil.example'
+curl -sS -b "$JAR" -c "$JAR" -o /dev/null -w "logout with the cookie -> %{http_code}\n" -X POST "$BASE/api/auth/logout" -H 'X-Token-Transport: cookie'
+rm -f "$JAR"
+
 step "Idempotency-Key"
 KEY="e2e-$SUFFIX"
 for i in 1 2; do

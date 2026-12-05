@@ -84,7 +84,7 @@ On top of the role rules, resource ownership is checked in code: a cohort's boar
 
 | Threat | Control | Where |
 |---|---|---|
-| Password guessing, account spam | 10 requests/min per IP on login, register, refresh and password change; same 401 for unknown user and wrong password | `RateLimitFilter`, `PasswordAuthenticator` |
+| Password guessing, account spam | 10 requests/min per IP on login, register and password change (refresh has its own 60/min bucket, since page loads refresh); same 401 for unknown user and wrong password | `RateLimitFilter`, `PasswordAuthenticator` |
 | Guessing one account from many IPs | Per-account backoff: 5 failures free, then 30 s doubling to 15 min; password not checked while locked; unknown names lock the same way | `LoginThrottle` |
 | Lost password | Reset link to a verified email only; same 202 for any address; 3 requests per address per hour; single-use token, SHA-256 at rest, 30 min; resetting ends every session and mails a notice | `AccountRecoveryService`, `AccountTokens`, `AccountEmailJob` |
 | Lost or stolen device | Session list with IP and user agent; end one session, all others, or all; the session's access token is refused at once | `SessionController`, `TokenVersionValidator` |
@@ -103,7 +103,9 @@ On top of the role rules, resource ownership is checked in code: a cohort's boar
 | Cost abuse of the LLM | Questions limited to 30/min per user | `RateLimitFilter` |
 | Duplicate writes from client retries | `Idempotency-Key` replays the first response | `IdempotencyFilter` |
 | CSRF | Not applicable: no cookies, bearer tokens only, so CSRF protection is off | `SecurityConfig` |
-| XSS in the web page | All server text is inserted with `textContent`, never `innerHTML` | `static/app.js` |
+| XSS in the web page | All server text is inserted with `textContent`, never `innerHTML`. The refresh token is an httpOnly cookie script cannot read, and the access token lives in memory only | `static/app.js`, `RefreshCookie` |
+| CSRF on the refresh cookie | The cookie is `SameSite=Strict`, scoped to `/api/auth`, and used only with the `X-Token-Transport: cookie` header (which needs a CORS preflight this server never grants), a matching `Origin` and no `Sec-Fetch-Site: cross-site` | `RefreshCookie` |
+| Session that never ends | Absolute limit of 30 days from login, copied onto every rotated token; no token outlives it | `RefreshTokenService`, V10 migration |
 
 ### Access tokens
 
@@ -192,16 +194,25 @@ Access tokens carry the version they were issued under (the `tv` claim). `TokenV
 | Holding another site's credentials | LeetCode is read by public username only, no session cookie | `LeetCodeGraphQlClient` |
 | Container breakout | Non-root user 10001, read-only root filesystem, all capabilities dropped, restricted Pod Security | `Dockerfile`, `deploy/k8s` |
 
-Known gaps are listed in the README's Limitations: the web page keeps tokens in `localStorage`, and the metrics endpoint is unauthenticated, so it must sit on a private network.
+Known gaps are listed in the README's Limitations: an XSS bug could still use the in-memory access token while the page is open, and the metrics endpoint is unauthenticated, so it must sit on a private network.
 
 
 ### Sessions
 
 A session is one login on one device: a refresh-token family. Each family records the IP and user agent of its latest refresh. Access tokens carry the family as the `sid` claim.
 
-- `GET /api/me/sessions` lists active sessions and marks the current one.
+- **Two limits.** A refresh token unused for 14 days (`JWT_REFRESH_TTL`) expires. The whole session ends 30 days after login (`SESSION_MAX_AGE`), however often it refreshes: every token row carries `session_expires_at`, set at login and copied unchanged on rotation, and a token's own expiry never passes it.
+- `GET /api/me/sessions` lists active sessions, marks the current one and shows when each ends at the latest.
 - `DELETE /api/me/sessions/{id}` ends one session. `DELETE /api/me/sessions` ends all but the current one. `?all=true` ends all of them by raising the token version, which also stops tokens issued before sessions were tracked.
 - Ending a session revokes its refresh tokens and writes a Redis key for its `sid` that lives as long as an access token. `TokenVersionValidator` reads that key and the user's token version in one `MGET` per request, so the access token stops working at once. If Redis is down, both are read from PostgreSQL.
+
+### Tokens in the browser
+
+- The web page sends `X-Token-Transport: cookie`. Login, register, refresh and password change then set the refresh token as a cookie (`HttpOnly; Secure; SameSite=Strict; Path=/api/auth`) and leave it out of the JSON. Other clients get it in the JSON as before.
+- The access token stays in a JavaScript variable, never in `localStorage`. A reload calls `/api/auth/refresh` with the cookie to get a new one.
+- Refresh and logout read the token from the body if one is given, else from the cookie. Using the cookie needs the `X-Token-Transport` header, an `Origin` of this server (or `APP_BASE_URL`) when one is sent, and no `Sec-Fetch-Site: cross-site`; otherwise 403. A failed cookie refresh and every logout clear the cookie.
+- Tabs share the cookie, so they take turns refreshing through a Web Lock (`navigator.locks`). Without it, two tabs could send the same token at once, and the second would look like a stolen copy and end the session.
+- Tokens a previous version left in `localStorage` are exchanged once for the cookie and then deleted.
 
 ### Forgotten password and email
 
@@ -318,8 +329,8 @@ sequenceDiagram
     end
 ```
 
-- The web page does this on its own: on a 401 it refreshes once and retries the request. Concurrent calls share one refresh, since each refresh token works only once.
-- **Logout** (`POST /api/auth/logout`) revokes the family of the presented token: that login ends, while other devices (other families) stay signed in. An access token already issued stays valid until it expires, at most 15 minutes.
+- The web page does this on its own, with the token in its cookie: on a 401 it refreshes once and retries the request. Concurrent calls share one refresh, since each refresh token works only once.
+- **Logout** (`POST /api/auth/logout`) revokes the family of the presented token: that login ends, and its access token stops working at once, while other devices (other families) stay signed in.
 - The row lock in `rotate` means two simultaneous refreshes with the same token cannot both succeed: the second one sees it used and revokes the family.
 
 ### Token family states

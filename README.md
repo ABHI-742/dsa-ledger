@@ -14,7 +14,7 @@ The idea comes from [Aryan1591/AlgoVerse](https://github.com/Aryan1591/AlgoVerse
 - **Leaderboards.** Easy 1, Medium 3, Hard 5 points per solve. Ties share a rank (1, 2, 2, 4) and are ordered by who got there first. The global board and "my rank" come from a Redis sorted set. Cohort boards (joined with an 8-character code, visible to members only) come from SQL.
 - **Insights.** Per learner: solved counts, coverage per topic, the three weakest topics, streaks, five suggested next problems from the weak topics, and lectures tagged with them. With an LLM configured, `?narrative=true` adds a short coaching paragraph.
 - **Lecture Q&A (hybrid RAG).** Admins add a lecture from a WebVTT, SRT or plain-text transcript; the call returns 202 and a job indexes it. Transcripts are parsed into timed cues, chunked with overlap, embedded with all-MiniLM-L6-v2 running in-process on ONNX Runtime, and stored in pgvector and a Postgres full-text index. A question runs both searches and fuses the rankings with Reciprocal Rank Fusion. With an LLM the answer cites sources as `[S1]`; without one, the closest sentences are quoted. Every source carries its timestamp and a deep link (`&t=75s` for YouTube).
-- **Auth.** 15-minute RS256 JWT access tokens (key rotation by `kid`, public keys at `/.well-known/jwks.json`, issuer, audience and payload checked) and rotating refresh tokens with reuse detection; logout ends a session. Login, register and refresh are rate limited per IP, lecture questions per user (429 with `Retry-After`).
+- **Auth.** 15-minute RS256 JWT access tokens (key rotation by `kid`, public keys at `/.well-known/jwks.json`, issuer, audience and payload checked) and rotating refresh tokens with reuse detection. Sessions end after 14 idle days or 30 days from login, whichever comes first; logout ends a session. The web page keeps the refresh token in an httpOnly cookie and the access token in memory only. Login, register and refresh are rate limited per IP (refresh in its own, larger bucket), lecture questions per user (429 with `Retry-After`).
 - **Idempotency keys.** Any authenticated POST accepts `Idempotency-Key`. A retried request gets the first response back instead of creating a second cohort or lecture.
 - **Ops.** Liveness and readiness probes; Prometheus metrics (HTTP plus `dsaledger_*` counters, timers and gauges for jobs, sync, RAG, leaderboard fallbacks, rate limiting and the circuit breaker); OpenTelemetry traces over OTLP (Jaeger in Compose); request IDs in headers, logs and error bodies; RFC 9457 problem-detail errors; Kubernetes manifests; k6 load-test scripts.
 - **Web page.** A dependency-free HTML/JS page at `/` covers the features above. OpenAPI docs are at `/swagger-ui.html`.
@@ -56,7 +56,7 @@ flowchart LR
 - **Redis is an index, Postgres is the truth.** The sorted-set score packs points and recency into one number, `points × 10^10 + (10^10 − 1 − lastSolvedEpochSeconds)`: more points rank first and, among equals, whoever reached the score earlier. My rank is the count of users with strictly more points, plus one. If Redis loses data or a post-commit write fails, nothing is lost: the reconciler rebuilds the set atomically (build a temp key, then `RENAME`).
 - **Hybrid retrieval, measured.** The labelled evaluation below shows what each part contributes on this corpus, including where it does not help.
 - **Local embedding model.** all-MiniLM-L6-v2 (Apache-2.0, 22 M parameters, 384 dimensions) runs in the JVM on ONNX Runtime, with a WordPiece tokenizer written in Java and checked against reference token ids. No Python sidecar and no per-query API cost. The model files are pinned by SHA-256 and baked into the Docker image. `EMBEDDING_PROVIDER=hashing` swaps in a model-free lexical embedder, `openai` any OpenAI-compatible API.
-- **Refresh token rotation with reuse detection.** Access tokens live 15 minutes and are never stored. Refresh tokens are 256 random bits, stored only as a SHA-256 hash, single use, grouped in one family per login. A token that was already used means a copy exists, so the whole family is revoked. Rotation locks the token row, so two concurrent refreshes with one token cannot both succeed.
+- **Refresh token rotation with reuse detection.** Access tokens live 15 minutes and are never stored. Refresh tokens are 256 random bits, stored only as a SHA-256 hash, single use, grouped in one family per login. A token that was already used means a copy exists, so the whole family is revoked. Rotation locks the token row, so two concurrent refreshes with one token cannot both succeed. A session also has an absolute limit (30 days from login) that refreshing never extends.
 - **Rate limiting with GCRA in a Lua script.** The Generic Cell Rate Algorithm stores one timestamp per client and rule, with no background refill and an exact `Retry-After`. The script runs atomically in Redis on Redis's clock, so replicas with skewed clocks agree. If Redis is unreachable, each replica falls back to an in-memory copy of the same algorithm: limits loosen by the replica count but never switch off.
 - **Circuit breaker on LeetCode.** If half of the last 20 calls failed for retryable reasons, calls fail fast for 60 s instead of tying up workers on timeouts; the jobs go back to the queue with backoff. "User does not exist" is an answer, not an outage, and never opens the breaker.
 - **LeetCode by public username, no cookie.** The original syncs with the user's LeetCode session cookie. This version uses only the public "recent accepted submissions" query, so it never holds a credential for another site. LeetCode caps that list at 20.
@@ -81,7 +81,7 @@ MiniLM clearly beats the lexical embedder, most of all on paraphrased questions 
 
 ## Tests
 
-`./mvnw verify` runs 147 tests in 33 classes, in 52 s on the machine below, including starting the PostgreSQL and Redis containers.
+`./mvnw verify` runs 154 tests in 34 classes, in 57 s on the machine below, including starting the PostgreSQL and Redis containers.
 
 - **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); Reciprocal Rank Fusion; the hashing embedder; insights rules; extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the circuit breaker (opens on outages, not on unknown users, fails fast when open). LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses; no real external API is called.
 - **Integration (Testcontainers: `pgvector/pgvector:pg16`, `redis:7-alpine`),** with the real Flyway migrations and seed:
@@ -173,7 +173,9 @@ All optional environment variables:
 | `JWT_ACTIVE_KEY_ID` | first key | Key that signs new tokens; the others still verify (rotation) |
 | `JWT_ALLOW_GENERATED_KEY` | `false` | Local runs only: without keys, generate a temporary one (Compose sets `true`) |
 | `JWT_ISSUER`, `JWT_AUDIENCE` | `dsa-ledger`, `dsa-ledger-api` | Written into tokens and required on every request |
-| `JWT_TTL`, `JWT_REFRESH_TTL` | `PT15M`, `P14D` | Token lifetimes |
+| `JWT_TTL`, `JWT_REFRESH_TTL` | `PT15M`, `P14D` | Access token lifetime; refresh token idle limit |
+| `SESSION_MAX_AGE` | `P30D` | Absolute session limit from login; refreshing never extends it |
+| `SESSION_COOKIE_SECURE` | `true` | Send the web page's refresh cookie over HTTPS only (browsers count `http://localhost` as secure) |
 | `PASSWORD_ENCODER`, `PASSWORD_BCRYPT_STRENGTH` | `bcrypt`, `12` | Algorithm for new password hashes (`bcrypt`, `argon2`, `pbkdf2`, `scrypt`) and bcrypt cost; old hashes are upgraded at the next login |
 | `PASSWORD_BLOCKLIST` | `classpath:common-passwords.txt` | Refused passwords, one per line; point it at a larger list with `file:/path` |
 | `LOGIN_PROTECTION_ENABLED` | `true` | Per-account backoff: 5 wrong passwords in a row are free, then 30 s doubling to 15 min |
@@ -183,7 +185,7 @@ All optional environment variables:
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_AUTH`, `SMTP_STARTTLS` | unset, `587`, ..., `true`, `true` | SMTP server for `MAIL_PROVIDER=smtp` |
 | `APP_BASE_URL` | `http://localhost:8080` | Public URL that links in emails point to |
 | `AUDIT_RETENTION` | `P365D` | How long security events are kept |
-| `RATE_LIMIT_ENABLED` | `true` | Login/register/refresh 10/min per IP, questions 30/min per user |
+| `RATE_LIMIT_ENABLED` | `true` | Login, register and password endpoints 10/min per IP; refresh 60/min per IP (its own bucket); questions 30/min per user |
 | `MANAGEMENT_OTLP_TRACING_ENDPOINT`, `TRACING_SAMPLE_PROBABILITY` | unset, `0.1` | Trace export over OTLP/HTTP |
 
 For example: `LLM_PROVIDER=anthropic LLM_MODEL=claude-haiku-5-5 LLM_API_KEY=... docker compose up -d`.
@@ -192,7 +194,7 @@ For example: `LLM_PROVIDER=anthropic LLM_MODEL=claude-haiku-5-5 LLM_API_KEY=... 
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| `POST /api/auth/register`, `/login`, `/refresh`, `/logout` | anyone | Tokens (register takes an optional email) |
+| `POST /api/auth/register`, `/login`, `/refresh`, `/logout` | anyone | Tokens (register takes an optional email). With `X-Token-Transport: cookie` the refresh token travels in an httpOnly cookie instead of the JSON |
 | `POST /api/auth/password-reset`, `/password-reset/confirm` | anyone | Forgotten password: mail a reset link (always 202), then set the new password with its token |
 | `POST /api/auth/email/verify` | anyone with the link | Confirm an email address |
 | `GET /api/problems`, `/api/problems/{slug}`, `/api/topics` | anyone (solved flags with a token) | Catalog |
@@ -229,7 +231,7 @@ Java 21 (virtual threads), Spring Boot 3.4 (Web, Data JPA, JDBC, Security with t
   - Signing keys sit in an environment variable or file, not in a KMS or HSM, so anyone who can read the pod's secrets can mint tokens. Key rotation is manual (three deploys).
   - There is no multi-factor login. Password reset depends on email, so an attacker who controls the user's mailbox can reset the password; the user gets a notice at that address, and the audit log records it.
   - The breached-password check needs outbound HTTPS to api.pwnedpasswords.com. Without it, sign-ups fall back to the local rules and a metric counts the misses.
-  - The web page keeps tokens in `localStorage`, which an XSS bug could read; an httpOnly cookie would need CSRF protection in return.
+  - An XSS bug could still use the in-memory access token while the page is open (at most 15 minutes per token), though it can no longer read the refresh token.
   - Prometheus and health endpoints are unauthenticated and belong behind a private network.
 - **Rate limits fall back to per-replica memory when Redis is down,** so during an outage the effective limit is the configured limit times the replica count.
 - **Insights load the whole catalog per request:** fine for hundreds of problems, not for tens of thousands.

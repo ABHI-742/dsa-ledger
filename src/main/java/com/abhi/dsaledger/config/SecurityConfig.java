@@ -51,7 +51,8 @@ public class SecurityConfig {
         }
         http.addFilterAfter(new PasswordChangeRequiredFilter(problems), BearerTokenAuthenticationFilter.class);
         http
-            // Bearer tokens only, no cookies, so there is no CSRF surface to protect.
+            // API calls use bearer tokens, which a browser never attaches by itself, so Spring's CSRF tokens are
+            // not needed. The one cookie (the refresh token, sent only to /api/auth) is guarded in RefreshCookie.
             .csrf(csrf -> csrf.disable())
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(auth -> auth

@@ -23,7 +23,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.test.context.TestPropertySource;
 
-@TestPropertySource(properties = {"dsaledger.rate-limit.auth-per-minute=3", "dsaledger.rate-limit.auth-burst=3"})
+@TestPropertySource(properties = {"dsaledger.rate-limit.auth-per-minute=3", "dsaledger.rate-limit.auth-burst=3",
+    "dsaledger.rate-limit.refresh-per-minute=5", "dsaledger.rate-limit.refresh-burst=5"})
 class RateLimitIntegrationTest extends IntegrationTestBase {
 
     @Autowired
@@ -43,6 +44,24 @@ class RateLimitIntegrationTest extends IntegrationTestBase {
             .andExpect(jsonPath("$.title").value("Too Many Requests"));
         // Another client is unaffected.
         mvc.perform(jsonBody(post("/api/auth/login"), creds).with(r -> { r.setRemoteAddr("198.51.100.7"); return r; }))
+            .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void refreshHasItsOwnBucketSoPageLoadsDoNotUseUpLogins() throws Exception {
+        String ip = "192.0.2." + (int) (Math.random() * 200 + 1);
+        Map<String, String> bogus = Map.of("refreshToken", "not-a-real-token");
+        for (int i = 0; i < 5; i++) {
+            mvc.perform(jsonBody(post("/api/auth/refresh"), bogus).with(r -> { r.setRemoteAddr(ip); return r; }))
+                .andExpect(status().isUnauthorized());
+        }
+        mvc.perform(jsonBody(post("/api/auth/refresh"), bogus).with(r -> { r.setRemoteAddr(ip); return r; }))
+            .andExpect(status().isTooManyRequests())
+            .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.startsWith("rate limit 'refresh' exceeded")));
+        // Five refreshes later, the same client can still log in: the login allowance is untouched.
+        Map<String, String> creds = Map.of("username", "nobody-" + UUID.randomUUID().toString().substring(0, 8),
+            "password", "wrong-password");
+        mvc.perform(jsonBody(post("/api/auth/login"), creds).with(r -> { r.setRemoteAddr(ip); return r; }))
             .andExpect(status().isUnauthorized());
     }
 

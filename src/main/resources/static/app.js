@@ -1,5 +1,11 @@
 // Minimal client for the dsa-ledger API. All server text goes in through textContent, never innerHTML.
-const state = { token: localStorage.getItem('token'), refresh: localStorage.getItem('refresh'), user: localStorage.getItem('user'), page: 0 };
+// Tokens are never stored where page script can read them later: the 15-minute access token lives in memory
+// only, and the refresh token is an httpOnly cookie the server sets (X-Token-Transport: cookie). A reload
+// gets a new access token from the cookie.
+const state = { token: null, user: null, page: 0 };
+// Older versions kept tokens in localStorage: move that session to the cookie once, then wipe the copies.
+let legacyRefresh = localStorage.getItem('refresh');
+for (const k of ['token', 'refresh', 'user']) localStorage.removeItem(k);
 const $ = (sel) => document.querySelector(sel);
 
 function el(tag, attrs = {}, ...children) {
@@ -13,24 +19,28 @@ function el(tag, attrs = {}, ...children) {
 
 function say(msg) { $('#status').textContent = msg; }
 
-// Access tokens last 15 minutes. On a 401, swap the refresh token for a new pair once (shared by concurrent
-// calls, since each refresh token works only once) and retry the request.
+const JSON_COOKIE = { 'Content-Type': 'application/json', 'X-Token-Transport': 'cookie' };
+
+// Get a new access token from the refresh cookie. Each refresh token works once, so concurrent calls share one
+// request, and tabs take turns through a Web Lock: the next tab then sends the cookie the last one received
+// instead of a used token (which the server would treat as theft and end the session).
 let refreshing = null;
 function renew() {
-  refreshing ??= fetch('/api/auth/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ refreshToken: state.refresh }) })
-    .then(async (r) => { if (!r.ok) return false; const t = await r.json(); setUser(t.token, t.username, t.refreshToken); return true; })
+  const call = () => fetch('/api/auth/refresh', { method: 'POST', headers: JSON_COOKIE,
+    body: JSON.stringify(legacyRefresh ? { refreshToken: legacyRefresh } : {}) });
+  refreshing ??= (navigator.locks ? navigator.locks.request('dsaledger-refresh', call) : call())
+    .then(async (r) => { legacyRefresh = null; if (!r.ok) return false; const t = await r.json(); setUser(t.token, t.username); return true; })
     .catch(() => false)
     .finally(() => { refreshing = null; });
   return refreshing;
 }
 
 async function api(path, { method = 'GET', body, retried = false } = {}) {
-  const headers = { 'Content-Type': 'application/json' };
+  const headers = { ...JSON_COOKIE };
   if (state.token) headers.Authorization = 'Bearer ' + state.token;
   const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (res.status === 401 && state.token) {
-    if (!retried && state.refresh && await renew()) return api(path, { method, body, retried: true });
+    if (!retried && await renew()) return api(path, { method, body, retried: true });
     logout(); throw new Error('Session expired, log in again');
   }
   const text = await res.text();
@@ -39,16 +49,13 @@ async function api(path, { method = 'GET', body, retried = false } = {}) {
   return data;
 }
 
-function setUser(token, user, refresh) {
-  state.token = token; state.user = user; state.refresh = refresh ?? null;
-  if (token) { localStorage.setItem('token', token); localStorage.setItem('user', user); }
-  else { localStorage.removeItem('token'); localStorage.removeItem('user'); }
-  if (state.refresh) localStorage.setItem('refresh', state.refresh); else localStorage.removeItem('refresh');
+function setUser(token, user) {
+  state.token = token; state.user = user;
   $('#who').textContent = user ? 'Signed in as ' + user : 'Not signed in';
 }
+// Ends the session on the server and removes the cookie (it is httpOnly, so only the server can).
 function logout() {
-  if (state.refresh) fetch('/api/auth/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ refreshToken: state.refresh }) }).catch(() => {});
+  fetch('/api/auth/logout', { method: 'POST', headers: JSON_COOKIE, body: '{}' }).catch(() => {});
   setUser(null, null);
 }
 
@@ -193,7 +200,7 @@ $('#login').addEventListener('submit', async (e) => {
     const body = { username: f.get('username'), password: f.get('password') };
     if (action === 'register' && f.get('email')) body.email = f.get('email');
     const r = await api('/api/auth/' + action, { method: 'POST', body });
-    setUser(r.token, r.username, r.refreshToken); e.target.reset();
+    setUser(r.token, r.username); e.target.reset();
     say(r.passwordChangeRequired ? 'Choose a new password before doing anything else'
       : action === 'register' ? (body.email ? 'Account created; check your email to confirm the address' : 'Account created') : 'Logged in');
     loadProfile();
@@ -215,7 +222,7 @@ async function loadProfile() {
 async function loadSecurity() {
   const sessions = await api('/api/me/sessions');
   $('#session-list').replaceChildren(...sessions.map((s) => el('li', {},
-    `${s.userAgent || 'unknown client'} from ${s.ip || '?'}, since ${new Date(s.startedAt).toLocaleString()}, last used ${new Date(s.lastUsedAt).toLocaleString()} `,
+    `${s.userAgent || 'unknown client'} from ${s.ip || '?'}, since ${new Date(s.startedAt).toLocaleString()}, last used ${new Date(s.lastUsedAt).toLocaleString()}, ends by ${new Date(s.expiresAt).toLocaleDateString()} `,
     s.current ? el('strong', {}, '(this device)') : el('button', { type: 'button', onclick: async () => {
       try { await api('/api/me/sessions/' + s.id, { method: 'DELETE' }); loadSecurity(); say('Session ended'); } catch (e) { say(e.message); }
     } }, 'End'))));
@@ -228,7 +235,7 @@ $('#change-password').addEventListener('submit', async (e) => {
   const f = new FormData(e.target);
   try {
     const r = await api('/api/me/password', { method: 'POST', body: { currentPassword: f.get('currentPassword'), newPassword: f.get('newPassword') } });
-    setUser(r.token, r.username, r.refreshToken); e.target.reset(); say('Password changed; every other session was logged out'); loadProfile();
+    setUser(r.token, r.username); e.target.reset(); say('Password changed; every other session was logged out'); loadProfile();
   } catch (err) { say(err.message); }
 });
 $('#change-email').addEventListener('submit', async (e) => {
@@ -242,7 +249,7 @@ $('#end-others').addEventListener('click', async () => {
 });
 $('#end-all').addEventListener('click', async () => {
   try { await api('/api/me/sessions?all=true', { method: 'DELETE' }); } catch (e) { /* this session ends too */ }
-  setUser(null, null); loadProfile(); $('#security').hidden = true; say('Logged out everywhere');
+  logout(); loadProfile(); $('#security').hidden = true; say('Logged out everywhere');
 });
 $('#forgot').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -292,7 +299,7 @@ $('#sync-now').addEventListener('click', async () => {
 });
 $('#logout').addEventListener('click', () => { logout(); loadProfile(); $('#security').hidden = true; say('Logged out'); });
 
-setUser(state.token, state.user, state.refresh);
+setUser(null, null);
 loadTopics().catch((e) => say(e.message));
-loadProblems();
-handleEmailLink();
+// Resume the session from the refresh cookie, if there is one, before showing what depends on who is signed in.
+renew().finally(() => { loadProblems(); handleEmailLink(); });
