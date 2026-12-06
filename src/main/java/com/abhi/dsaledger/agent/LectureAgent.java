@@ -32,10 +32,13 @@ import org.springframework.stereotype.Service;
  * times with different words; list lectures; find problems; read the user's progress), the app runs each tool
  * with the user's own identity, and the loop ends when the model answers or a limit is reached.
  *
- * <p>Limits: {@code maxSteps} model turns, {@code maxToolCalls} tools in total. On the last allowed turn the model
- * is told it may not call tools ({@code tool_choice: none}), so it has to answer from what it found. If the model
- * fails (error, timeout, open circuit), the question is answered extractively from the passages found so far, or
- * from a fresh search.
+ * <p>Limits: {@code maxSteps} model turns, {@code maxToolCalls} tools in total, and {@code timeBudget} for the
+ * whole question (checked before each further model call, so the worst case is the budget plus one call's
+ * timeout). On the last allowed turn the model is told it may not call tools ({@code tool_choice: none}), so it
+ * has to answer from what it found. A reply that stopped at the output limit is never acted on: its tool calls may
+ * be cut off, so none is run, and its text is returned marked {@code truncated} and not cached. If the model fails
+ * (error, timeout, open circuit), the budget runs out, or the model is cut off before answering, the question is
+ * answered extractively from the passages found so far, or from a fresh search, with {@code fallback} saying why.
  *
  * <p>Safety: tools are read-only and scoped to the asker, so text planted in a transcript can at most change the
  * wording of an answer, not act or reach other users' data. The system prompt also tells the model that tool
@@ -107,14 +110,36 @@ public class LectureAgent {
             : question + "\n\n(The question is about lecture " + lectureId + "; search only that lecture.)"));
         List<ToolStep> steps = new ArrayList<>();
         Set<String> used = new HashSet<>();
-        String text;
+        long deadline = System.nanoTime() + limits.timeBudget().toNanos();
+        String text = null;
+        boolean truncated = false;
+        String fallbackReason = null;
+        String detail = null;
         int turns = 0;
         try {
             while (true) {
+                if (turns > 0 && System.nanoTime() >= deadline) {
+                    // Checked before each further model call; a call already running finishes or times out.
+                    meters.counter("dsaledger.agent.budget_exhausted").increment();
+                    fallbackReason = "time_budget";
+                    detail = "time budget " + limits.timeBudget() + " used up after " + turns + " turns";
+                    break;
+                }
                 turns++;
                 boolean last = turns >= limits.maxSteps() || steps.size() >= limits.maxToolCalls();
                 Chat.Reply reply = llm.chat(new Chat.Request(SYSTEM_PROMPT, List.copyOf(messages), definitions,
                     last));
+                if (lectures.isTruncated(reply)) {
+                    // Out of output tokens: any tool call in this turn may be cut off, so none is run.
+                    if (reply.text().isBlank()) {
+                        fallbackReason = "truncated";
+                        detail = "the model reached its output limit before answering";
+                    } else {
+                        text = reply.text();
+                        truncated = true;
+                    }
+                    break;
+                }
                 if (!reply.wantsTools() || last) {
                     if (last && reply.wantsTools()) {
                         meters.counter("dsaledger.agent.limit_reached").increment();
@@ -130,21 +155,24 @@ public class LectureAgent {
                 messages.add(new Chat.ToolResults(results));
             }
         } catch (RuntimeException e) {
-            Answer fb = fallback(question, lectureId, k, ctx, steps, e);
-            sample.stop(meters.timer("dsaledger.rag.ask", "mode", fb.mode(), "cached", "false"));
-            return fb;
+            fallbackReason = "llm_error";
+            detail = e.toString();
         }
         meters.summary("dsaledger.agent.steps").record(turns);
         meters.summary("dsaledger.agent.tool_calls").record(steps.size());
+        if (fallbackReason == null && (text == null || text.isBlank())) {
+            fallbackReason = "llm_error";
+            detail = "empty reply";
+        }
 
         Answer answer;
-        if (text == null || text.isBlank()) {
-            answer = fallback(question, lectureId, k, ctx, steps, new IllegalStateException("empty reply"));
+        if (fallbackReason != null) {
+            answer = fallback(question, lectureId, k, ctx, steps, fallbackReason, detail);
         } else {
             answer = new Answer(text, "agent", lectures.retrievalMode(), llm.name(), ctx.sources(),
-                List.copyOf(steps), false, null);
+                List.copyOf(steps), false, null, truncated);
             boolean personal = used.stream().map(tools::get).anyMatch(AgentTool::personal);
-            if (!personal) {
+            if (!personal && answer.cacheable()) {
                 key.ifPresent(kk -> cache.storeAnswer(kk, answer));
             }
         }
@@ -153,7 +181,7 @@ public class LectureAgent {
     }
 
     private Answer fallback(String question, Long lectureId, int k, ToolContext ctx, List<ToolStep> steps,
-                            RuntimeException cause) {
+                            String reason, String detail) {
         List<Source> sources = ctx.sources();
         if (sources.isEmpty()) {
             try {
@@ -162,9 +190,7 @@ public class LectureAgent {
                 log.warn("Fallback search failed too: {}", e.toString());
             }
         }
-        Answer fb = lectures.fallback(question, sources, cause);
-        return new Answer(fb.answer(), fb.mode(), fb.retrieval(), fb.provider(), fb.sources(), List.copyOf(steps),
-            false, fb.fallback());
+        return lectures.fallback(question, sources, reason, detail).withToolCalls(steps);
     }
 
     /** Runs one tool call. Never throws: every failure becomes an error result the model can see. */

@@ -31,6 +31,8 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.TestPropertySource;
 
 /**
  * The tool-calling lecture assistant end to end, against a scripted model: each test queues the replies the
@@ -38,6 +40,8 @@ import org.springframework.context.annotation.Primary;
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @Import(LectureAgentIntegrationTest.ScriptedModel.class)
+// A short budget so the time-budget test is quick; every other question here finishes well within it.
+@TestPropertySource(properties = "dsaledger.agent.time-budget=PT2S")
 class LectureAgentIntegrationTest extends IntegrationTestBase {
 
     /** A model whose replies the test scripts; every request it receives is kept for assertions. */
@@ -87,13 +91,17 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
     @Autowired
     LectureService lectureService;
 
+    @Autowired
+    JdbcTemplate jdbc;
+
+    private String admin;
     private long binarySearchId;
     private long graphsId;
     private String user;
 
     @BeforeAll
     void ingest() throws Exception {
-        String admin = adminToken();
+        admin = adminToken();
         user = newUser("agent");
         binarySearchId = add(admin, "Agent test: binary search", "binary-search", "binary-search.vtt");
         graphsId = add(admin, "Agent test: graph traversal", "graph", "graph-traversal.srt");
@@ -249,6 +257,93 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
         assertThat(a.get("sources")).isNotEmpty();
         assertThat(a.get("toolCalls")).hasSize(1);
         assertThat(a.get("cached").asBoolean()).isFalse();
+    }
+
+    @Test
+    void noFurtherModelCallStartsOnceTheTimeBudgetIsUsedUp() throws Exception {
+        MODEL.replies.add(req -> {
+            try {
+                Thread.sleep(2_100); // a slow model turn that uses up the 2 s budget
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return call("search_lectures", "{\"query\":\"binary search sorted array\"}").apply(req);
+        });
+        MODEL.replies.add(answer("never asked for"));
+
+        JsonNode a = ask(Map.of("question", "What does binary search need? (agent budget test)"));
+
+        assertThat(MODEL.requests).hasSize(1);
+        assertThat(a.get("fallback").asText()).isEqualTo("time_budget");
+        assertThat(a.get("mode").asText()).isEqualTo("extractive");
+        assertThat(a.get("toolCalls")).hasSize(1); // the tool the slow turn asked for still ran
+        assertThat(a.get("sources")).isNotEmpty();
+        assertThat(a.get("cached").asBoolean()).isFalse();
+    }
+
+    @Test
+    void anAnswerCutOffAtTheOutputLimitIsMarkedAndNeverCached() throws Exception {
+        Map<String, Object> q = Map.of("question", "Explain binary search in detail (agent truncation test)");
+        MODEL.replies.add(req -> new Chat.Reply("Binary search halves the range each", List.of(), "max_tokens",
+            Chat.Usage.NONE));
+        JsonNode a = ask(q);
+        assertThat(a.get("mode").asText()).isEqualTo("agent");
+        assertThat(a.get("truncated").asBoolean()).isTrue();
+        assertThat(a.get("fallback").isNull()).isTrue();
+
+        MODEL.replies.add(answer("A complete answer."));
+        JsonNode again = ask(q);
+        assertThat(again.get("cached").asBoolean()).isFalse();
+        assertThat(again.get("truncated").asBoolean()).isFalse();
+        assertThat(MODEL.requests).hasSize(2);
+    }
+
+    @Test
+    void aToolCallCutOffAtTheOutputLimitIsNotRun() throws Exception {
+        MODEL.replies.add(req -> {
+            try {
+                return new Chat.Reply("", List.of(new Chat.ToolCall("c1", "search_lectures",
+                    JSON.readTree("{\"query\":\"bin\"}"))), "max_tokens", Chat.Usage.NONE);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+
+        JsonNode a = ask(Map.of("question", "How does binary search work? (agent cut tool call test)"));
+
+        assertThat(a.get("toolCalls")).isEmpty();
+        assertThat(a.get("fallback").asText()).isEqualTo("truncated");
+        assertThat(a.get("sources")).isNotEmpty(); // quoted from a fresh search instead
+        assertThat(MODEL.requests).hasSize(1);
+    }
+
+    @Test
+    void theOneShotPathAlsoMarksAndSkipsCachingCutOffAnswers() {
+        String q = "Why is binary search fast? (one-shot truncation test)";
+        MODEL.replies.add(req -> new Chat.Reply("Because each step", List.of(), "max_tokens", Chat.Usage.NONE));
+        LectureService.Answer a = lectureService.ask(q, null, null);
+        assertThat(a.mode()).isEqualTo("generated");
+        assertThat(a.truncated()).isTrue();
+        assertThat(MODEL.requests.get(0).tools()).isEmpty();
+
+        MODEL.replies.add(answer("Each step halves the range [S1]."));
+        LectureService.Answer b = lectureService.ask(q, null, null);
+        assertThat(b.cached()).isFalse();
+        assertThat(b.truncated()).isFalse();
+        assertThat(lectureService.ask(q, null, null).cached()).isTrue(); // the complete answer was cached
+    }
+
+    @Test
+    void theIndexVersionIsRaisedInPostgresWithEveryIndexChange() throws Exception {
+        long before = jdbc.queryForObject("SELECT version FROM rag_index_version", Long.class);
+        long extra = add(admin, "Agent test: throwaway", "heap", "heaps.srt");
+        long afterIndex = jdbc.queryForObject("SELECT version FROM rag_index_version", Long.class);
+        assertThat(afterIndex).isGreaterThan(before);
+
+        mvc.perform(auth(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+            .delete("/api/admin/lectures/" + extra), admin)).andExpect(status().isNoContent());
+        assertThat(jdbc.queryForObject("SELECT version FROM rag_index_version", Long.class))
+            .isGreaterThan(afterIndex);
     }
 
     @Test

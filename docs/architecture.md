@@ -604,10 +604,11 @@ With a provider that supports tool calling, `POST /api/lectures/ask` runs `Lectu
 | `find_problems` | Catalog problems by topic, difficulty or title, each with whether the asker solved it | yes |
 | `get_my_progress` | The asker's progress report (the same one `/api/me/insights` shows) | yes |
 
-- **The loop.** Up to 5 model turns and 8 tool calls. On the last turn the request sets `tool_choice: none`, so the model has to answer. Calls the model asks for in one turn run in order, and their results go back together.
+- **The loop.** Up to 5 model turns, 8 tool calls and a 30 s time budget per question. The budget is checked before each further model call, so the worst case is the budget plus one call's timeout. On the last turn the request sets `tool_choice: none`, so the model has to answer.
+- **Cut-off replies.** A reply that stopped at the output limit (`max_tokens`) is never acted on: tool calls in it may be cut off mid-argument, so none is run. Its text is returned with `truncated: true` and not cached; if it has no text, the answer is quoted instead (`fallback: "truncated"`). The one-shot path marks cut-off answers the same way. Calls the model asks for in one turn run in order, and their results go back together.
 - **Untrusted arguments.** The model writes the arguments, so each tool checks them (types, ranges, unknown fields refused). A bad call, an unknown tool or a failure goes back to the model as an error result it can correct; internals are never sent back. Results are capped at 6000 characters.
 - **Prompt injection.** Every tool is read-only and runs as the asking user, so text planted in a transcript can at most change an answer's wording, not take an action or reach another user's data. The system prompt also says tool results are data.
-- **Failure.** If the model fails (error, timeout, open circuit breaker), the answer is quoted from the passages found so far, or from a fresh search, and marked `fallback: "llm_error"`.
+- **Failure.** If the model fails (error, timeout, open circuit breaker) or the time budget runs out, the answer is quoted from the passages found so far, or from a fresh search, and marked `fallback: "llm_error"` or `"time_budget"`.
 - **Provider mapping.** `Chat` holds provider-neutral messages, tools, calls and results. `AnthropicClient` maps them to `tool_use` / `tool_result` blocks; `OpenAiChatClient` maps them to `tool_calls` and `role: tool` messages.
 
 ### Caches
@@ -616,10 +617,10 @@ With a provider that supports tool calling, `POST /api/lectures/ask` runs `Lectu
 |---|---|---|---|
 | Chunk vectors (Postgres) | model + SHA-256 of the chunk text | as long as the chunk | the chunk being replaced |
 | Question embedding (Redis) | model + normalised question | 1 day | model change (new key) |
-| Answer (Redis) | index version + question + lecture filter + k + retrieval mode + models + prompt version + tool set | 1 hour | any re-index or lecture deletion (index version bump) |
+| Answer (Redis) | index version + question + lecture filter + k + retrieval mode + models + prompt version + tool set | 1 hour | any re-index or lecture deletion: `rag_index_version` in PostgreSQL is raised in the same transaction, so a Redis outage cannot skip it |
 | Prompt (Anthropic) | system prompt + tools | provider's 5-minute window | prompt change |
 
-Answers built with a personal tool, and fallback answers, are never stored. Keys hold hashes, never question text. If Redis is down, every cache is skipped and the work is done.
+Answers built with a personal tool, fallback answers and cut-off answers are never stored. Keys hold hashes, never question text. If Redis is down, every cache is skipped and the work is done.
 
 ### Observability
 
@@ -634,7 +635,8 @@ Answers built with a personal tool, and fallback answers, are never stored. Keys
 | `dsaledger.rag.top_similarity{mode}`, `.agreement` | Best cosine similarity per question; share of hits both searches found |
 | `dsaledger.rag.cache{cache, result}` | Hits, misses and Redis errors per cache |
 | `dsaledger.rag.ask{mode, cached}` | End-to-end answer time by mode (agent, generated, extractive, empty) |
-| `dsaledger.rag.llm_fallbacks` | Answers quoted because the model failed |
+| `dsaledger.rag.llm_fallbacks{reason}` | Answers quoted instead of generated: llm_error, time_budget or truncated |
+| `dsaledger.rag.truncated_answers`, `dsaledger.agent.budget_exhausted` | Replies cut off at the output limit; questions that ran out of time |
 | `dsaledger.rag.index.stage{stage}`, `.chunks_reused`, `.chunks_per_lecture` | Indexing time per stage (parse, chunk, embed, store) and how much re-embedding was saved |
 
 Prompts, questions and answers are never put in metrics, spans or logs.

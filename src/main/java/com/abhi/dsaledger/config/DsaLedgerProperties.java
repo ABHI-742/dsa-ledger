@@ -106,10 +106,12 @@ public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag r
     /**
      * The lecture assistant's tool-calling loop. It runs only when the LLM supports tools and {@code enabled} is
      * true. {@code maxSteps} bounds model turns per question, {@code maxToolCalls} the tools run in total;
-     * {@code maxResultChars} caps what one tool result sends back to the model.
+     * {@code maxResultChars} caps what one tool result sends back to the model. {@code timeBudget} bounds a whole
+     * question: no further model call starts after it (so the worst case is the budget plus one LLM timeout).
      */
     public record Agent(@DefaultValue("true") boolean enabled, @DefaultValue("5") int maxSteps,
-                        @DefaultValue("8") int maxToolCalls, @DefaultValue("6000") int maxResultChars) {
+                        @DefaultValue("8") int maxToolCalls, @DefaultValue("6000") int maxResultChars,
+                        @DefaultValue("PT30S") Duration timeBudget) {
     }
 
     /**

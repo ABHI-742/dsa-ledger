@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import com.abhi.dsaledger.ai.Chat;
 import com.abhi.dsaledger.ai.EmbeddingClient;
 import com.abhi.dsaledger.ai.HashingEmbeddingClient;
 import com.abhi.dsaledger.ai.LlmClient;
@@ -54,16 +55,28 @@ public class LectureService {
      * @param mode      generated (one LLM call), agent (LLM with tools), extractive (no LLM) or empty
      * @param toolCalls the tools the assistant ran, in order (agent mode only)
      * @param cached    served from the answer cache
-     * @param fallback  why the LLM was not used although one is configured (llm_error), or null
+     * @param fallback  why the answer is quoted although an LLM is configured: llm_error, time_budget or
+     *                  truncated (the model ran out of tokens in the middle of a tool call); null otherwise
+     * @param truncated the model hit its output limit, so the answer may stop mid-sentence
      */
     public record Answer(String answer, String mode, String retrieval, String provider, List<Source> sources,
-                         List<ToolStep> toolCalls, boolean cached, String fallback) {
-        Answer(String answer, String mode, String retrieval, String provider, List<Source> sources) {
-            this(answer, mode, retrieval, provider, sources, List.of(), false, null);
+                         List<ToolStep> toolCalls, boolean cached, String fallback, boolean truncated) {
+        public Answer(String answer, String mode, String retrieval, String provider, List<Source> sources) {
+            this(answer, mode, retrieval, provider, sources, List.of(), false, null, false);
         }
 
         Answer asCached() {
-            return new Answer(answer, mode, retrieval, provider, sources, toolCalls, true, fallback);
+            return new Answer(answer, mode, retrieval, provider, sources, toolCalls, true, fallback, truncated);
+        }
+
+        public Answer withToolCalls(List<ToolStep> steps) {
+            return new Answer(answer, mode, retrieval, provider, sources, List.copyOf(steps), cached, fallback,
+                truncated);
+        }
+
+        /** Only complete answers that the model (or the extractive path, by design) produced may be cached. */
+        public boolean cacheable() {
+            return fallback == null && !truncated;
         }
     }
 
@@ -187,10 +200,10 @@ public class LectureService {
                 chunks.deleteForLecture(lectureId);
                 chunks.insertAll(lectureId, parts, java.util.Arrays.asList(vectors));
                 l.markReady(embeddings.name());
+                chunks.bumpIndexVersion(); // same transaction: cached answers can never outlive these chunks
             });
             return null;
         });
-        cache.invalidateAnswers();
         meters.counter("dsaledger.rag.chunks_ingested").increment(parts.size());
         meters.counter("dsaledger.rag.chunks_reused").increment(reused);
         meters.summary("dsaledger.rag.chunks_per_lecture").record(parts.size());
@@ -234,8 +247,10 @@ public class LectureService {
         if (!lectures.existsById(lectureId)) {
             throw ApiException.notFound("lecture");
         }
-        lectures.deleteById(lectureId);
-        cache.invalidateAnswers();
+        tx.executeWithoutResult(s -> {
+            lectures.deleteById(lectureId);
+            chunks.bumpIndexVersion();
+        });
     }
 
     /** Called when indexing is given up on. A lecture that already has chunks keeps serving them. */
@@ -272,7 +287,7 @@ public class LectureService {
         } else {
             answer = new Answer(extractive(question, sources), "extractive", retrievalMode(), llm.name(), sources);
         }
-        if (answer.fallback() == null) {
+        if (answer.cacheable()) {
             key.ifPresent(kk -> cache.storeAnswer(kk, answer));
         }
         sample.stop(meters.timer("dsaledger.rag.ask", "mode", answer.mode(), "cached", "false"));
@@ -282,21 +297,37 @@ public class LectureService {
     static final String NO_MATCH = "No indexed lecture passage matches this question.";
 
     private Answer generate(String question, List<Source> sources) {
+        Chat.Reply reply;
         try {
-            return new Answer(llm.complete(SYSTEM_PROMPT, prompt(question, sources)), "generated", retrievalMode(),
-                llm.name(), sources);
+            reply = llm.chat(new Chat.Request(SYSTEM_PROMPT,
+                List.of(new Chat.UserText(prompt(question, sources))), List.of(), false));
         } catch (RuntimeException e) {
-            return fallback(question, sources, e);
+            return fallback(question, sources, "llm_error", e.toString());
         }
+        boolean truncated = isTruncated(reply);
+        return new Answer(reply.text(), "generated", retrievalMode(), llm.name(), sources, List.of(), false, null,
+            truncated);
     }
 
-    /** The extractive answer, marked as a fallback, when a configured LLM fails or its circuit is open. */
-    public Answer fallback(String question, List<Source> sources, RuntimeException cause) {
-        log.warn("LLM call failed, answering extractively: {}", cause.toString());
-        meters.counter("dsaledger.rag.llm_fallbacks").increment();
+    /** True when the model stopped at its output limit; counted as dsaledger.rag.truncated_answers. */
+    public boolean isTruncated(Chat.Reply reply) {
+        boolean truncated = "max_tokens".equals(reply.stopReason());
+        if (truncated) {
+            meters.counter("dsaledger.rag.truncated_answers").increment();
+        }
+        return truncated;
+    }
+
+    /**
+     * The extractive answer, marked with why the configured LLM was not used: llm_error (failure or open
+     * circuit), time_budget or truncated. Counted as dsaledger.rag.llm_fallbacks{reason}.
+     */
+    public Answer fallback(String question, List<Source> sources, String reason, String detail) {
+        log.warn("Answering extractively ({}): {}", reason, detail);
+        meters.counter("dsaledger.rag.llm_fallbacks", "reason", reason).increment();
         String text = sources.isEmpty() ? NO_MATCH : extractive(question, sources);
         return new Answer(text, sources.isEmpty() ? "empty" : "extractive", retrievalMode(), llm.name(), sources,
-            List.of(), false, "llm_error");
+            List.of(), false, reason, false);
     }
 
     /** Validates a question and returns the k to use. */

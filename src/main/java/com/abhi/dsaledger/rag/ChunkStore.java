@@ -104,6 +104,16 @@ public class ChunkStore {
             "SELECT EXISTS (SELECT 1 FROM lecture_transcript WHERE lecture_id = ?)", Boolean.class, lectureId));
     }
 
+    /** Raises the index version; call inside the transaction that changes chunks or deletes a lecture. */
+    public void bumpIndexVersion() {
+        jdbc.update("UPDATE rag_index_version SET version = version + 1 WHERE id = 1");
+    }
+
+    public long indexVersion() {
+        Long v = jdbc.queryForObject("SELECT version FROM rag_index_version WHERE id = 1", Long.class);
+        return v == null ? 0 : v;
+    }
+
     public void deleteForLecture(long lectureId) {
         jdbc.update("DELETE FROM lecture_chunk WHERE lecture_id = ?", lectureId);
     }

@@ -27,8 +27,8 @@ import org.springframework.stereotype.Component;
  *   <li><b>Question embeddings</b>, keyed by embedding model and normalised question. Saves the embedding call
  *       (an HTTP call with the openai provider, ~10 ms of CPU with onnx) for repeated questions.</li>
  *   <li><b>Answers</b>, keyed by the index version and everything the answer depends on. The index version is a
- *       counter bumped whenever a lecture's chunks change or a lecture is deleted, so a cached answer never
- *       outlives the passages it was built from. The caller decides what may be cached: answers built from the
+ *       PostgreSQL counter raised in the same transaction as every chunk swap and lecture deletion, so a cached
+ *       answer never outlives the passages it was built from, even across a Redis outage. The caller decides what may be cached: answers built from the
  *       asker's own data (their progress) and fallback answers are not.</li>
  * </ul>
  * Keys hold SHA-256 hashes, never question text.
@@ -36,19 +36,20 @@ import org.springframework.stereotype.Component;
 @Component
 public class RagCache {
 
-    static final String VERSION_KEY = "rag:index-version";
-
     private static final Logger log = LoggerFactory.getLogger(RagCache.class);
 
     private final StringRedisTemplate redis;
+    private final ChunkStore chunks;
     private final MeterRegistry meters;
     private final ObjectMapper json;
     private final boolean enabled;
     private final Duration queryTtl;
     private final Duration answerTtl;
 
-    public RagCache(StringRedisTemplate redis, MeterRegistry meters, ObjectMapper json, DsaLedgerProperties props) {
+    public RagCache(StringRedisTemplate redis, ChunkStore chunks, MeterRegistry meters, ObjectMapper json,
+                    DsaLedgerProperties props) {
         this.redis = redis;
+        this.chunks = chunks;
         this.meters = meters;
         this.json = json;
         this.enabled = props.ragCache().enabled();
@@ -82,24 +83,18 @@ public class RagCache {
     }
 
     /**
-     * The key for an answer, or empty when answers are not cached (off, or the index version is unreadable).
-     * {@code parts} must name everything the answer depends on besides the index.
+     * The key for an answer, or empty when answers are not cached. The index version comes from PostgreSQL,
+     * where it is raised in the same transaction as every index change. {@code parts} must name everything the
+     * answer depends on besides the index.
      */
     public Optional<String> answerKey(String... parts) {
         if (!enabled || answerTtl.isZero()) {
             return Optional.empty();
         }
-        try {
-            String version = redis.opsForValue().get(VERSION_KEY);
-            String[] all = new String[parts.length + 1];
-            all[0] = version == null ? "0" : version;
-            System.arraycopy(parts, 0, all, 1, parts.length);
-            return Optional.of("rag:answer:" + hash(all));
-        } catch (RuntimeException e) {
-            count("answer", "error");
-            log.debug("Answer cache unavailable: {}", e.getMessage());
-            return Optional.empty();
-        }
+        String[] all = new String[parts.length + 1];
+        all[0] = Long.toString(chunks.indexVersion());
+        System.arraycopy(parts, 0, all, 1, parts.length);
+        return Optional.of("rag:answer:" + hash(all));
     }
 
     public Optional<LectureService.Answer> findAnswer(String key) {
@@ -120,17 +115,6 @@ public class RagCache {
             redis.opsForValue().set(key, json.writeValueAsString(answer), answerTtl);
         } catch (Exception e) {
             log.debug("Answer cache write failed: {}", e.getMessage());
-        }
-    }
-
-    /** Makes every cached answer unreachable; call after lecture chunks change. Old entries expire on their own. */
-    public void invalidateAnswers() {
-        try {
-            redis.opsForValue().increment(VERSION_KEY);
-        } catch (RuntimeException e) {
-            // Redis is down, so nothing can be read from the cache either; answers expire within answerTtl.
-            count("answer", "error");
-            log.warn("Could not invalidate cached answers: {}", e.getMessage());
         }
     }
 
