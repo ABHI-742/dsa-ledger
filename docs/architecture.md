@@ -30,14 +30,14 @@ flowchart LR
     end
 
     A1 & A2 --> PG[("PostgreSQL 16 + pgvector<br/>source of truth, job queue,<br/>vector + full-text index, ShedLock")]
-    A1 & A2 --> R[("Redis<br/>leaderboard sorted set,<br/>rate-limit state")]
+    A1 & A2 --> R[("Redis<br/>leaderboard sorted set, rate-limit<br/>and login state, question caches")]
     W1 & W2 -->|"circuit breaker + rate limit"| LC["leetcode.com GraphQL"]
     A1 & A2 -.->|"OTLP traces"| J["Jaeger / collector"]
     A1 & A2 -.->|"only if configured"| LLM["LLM / embedding API"]
 ```
 
 - Every replica is identical and stateless: any replica can serve any request, and every replica runs a job worker.
-- **Postgres is the only source of truth.** Redis holds data that can be rebuilt from Postgres (the leaderboard) or that is short-lived (rate-limit counters). Losing Redis degrades speed, not correctness.
+- **Postgres is the only source of truth.** Redis holds data that can be rebuilt from Postgres (the leaderboard, cached session versions) or that is short-lived (rate-limit and login-backoff counters, question embeddings and answers). Losing Redis degrades speed, not correctness.
 - External calls (LeetCode, an LLM) never happen inside a database transaction.
 
 ---
