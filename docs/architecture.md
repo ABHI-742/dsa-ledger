@@ -539,13 +539,24 @@ Easy 1, Medium 3, Hard 5 points per solve. Ties share a rank (1, 2, 2, 4); among
 
 ```mermaid
 flowchart LR
-    T["POST /api/admin/lectures<br/>VTT / SRT / text"] --> TX1["One transaction:<br/>lecture (PROCESSING), transcript, job"]
-    TX1 --> J["lecture-index job"]
-    J --> P["Parse timed cues"] --> C["Chunk: ~600 chars, cut at sentence ends,<br/>120 chars carried over"]
-    C --> R{"Text already embedded<br/>by this model? (SHA-256)"}
-    R -- yes --> RV["Reuse stored vector"]
-    R -- no --> E["Embed in batches of 32<br/>MiniLM on ONNX (default)"]
-    RV & E --> TX2["One transaction: delete old chunks,<br/>insert new, mark READY,<br/>raise rag_index_version"]
+    T["POST /api/admin/lectures<br/>VTT, SRT or plain text"]
+    TX1["One transaction:<br/>lecture PROCESSING, transcript, job"]
+    J["lecture-index job"]
+    P["Parse timed cues"]
+    C["Chunk: about 600 chars, cut at sentence ends,<br/>120 chars carried over"]
+    R{"Text already embedded<br/>by this model?<br/>SHA-256 lookup"}
+    RV["Reuse stored vector"]
+    EMB["Embed in batches of 32<br/>MiniLM on ONNX by default"]
+    TX2["One transaction: delete old chunks,<br/>insert new, mark READY,<br/>raise rag_index_version"]
+    T --> TX1
+    TX1 --> J
+    J --> P
+    P --> C
+    C --> R
+    R -->|yes| RV
+    R -->|no| EMB
+    RV --> TX2
+    EMB --> TX2
 ```
 
 - The transcript is validated before anything is stored (bad input is a 400, not a failed job) and kept in `lecture_transcript`, so a lecture can be re-indexed after the embedding model changes.
@@ -557,22 +568,38 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    Q["POST /api/lectures/ask"] --> AC{"Answer cached for<br/>this index version?"}
-    AC -- yes --> OUT
-    AC -- no --> M{"LLM with tools<br/>and agent enabled?"}
-    M -- yes --> AG["Agent loop (below)"]
-    M -- no --> S1["Search"]
-    S1 --> L{"LLM configured?"}
-    L -- yes --> G["One LLM call:<br/>answer with [S#] citations"]
-    L -- "no, or it fails" --> X["Quote the 3 sentences<br/>closest to the question"]
+    Q["POST /api/lectures/ask"]
+    AC{"Answer cached for<br/>this index version?"}
+    M{"LLM with tools<br/>and agent enabled?"}
+    AG["Agent loop, see below"]
+    S1["Search"]
+    L{"LLM configured?"}
+    G["One LLM call:<br/>answer citing S1, S2"]
+    X["Quote the 3 sentences<br/>closest to the question"]
+    OUT["Answer: mode, sources with timestamp,<br/>deep link and rank in each search,<br/>toolCalls, cached, fallback, truncated"]
+    Q --> AC
+    AC -->|yes| OUT
+    AC -->|no| M
+    M -->|yes| AG
+    M -->|no| S1
+    S1 --> L
+    L -->|yes| G
+    L -->|"no, or it fails"| X
     AG --> OUT
-    G & X --> OUT["Answer: mode, sources with timestamp,<br/>deep link and rank in each search,<br/>toolCalls, cached, fallback, truncated"]
+    G --> OUT
+    X --> OUT
 
-    subgraph Search["Search (hybrid, the default)"]
+    subgraph Search["Search: hybrid, the default"]
         direction LR
-        QE["Question embedding<br/>(Redis cache)"] --> V["Vector top 20+<br/>pgvector HNSW, cosine"]
-        FT["Full-text top 20+<br/>OR-ed lexemes, ts_rank / length"]
-        V & FT --> F["Reciprocal Rank Fusion<br/>Σ 1/(60 + rank)"] --> K["top k (default 4)"]
+        QE["Question embedding<br/>cached in Redis"]
+        V["Vector top 20 or more<br/>pgvector HNSW, cosine"]
+        FT["Full-text top 20 or more<br/>OR-ed lexemes, ts_rank by length"]
+        F["Reciprocal Rank Fusion<br/>sum of 1/(60 + rank)"]
+        K["top k, default 4"]
+        QE --> V
+        V --> F
+        FT --> F
+        F --> K
     end
 ```
 
@@ -683,20 +710,32 @@ Flyway owns the schema; JPA validates against it.
 
 ```mermaid
 flowchart TB
-    subgraph K8s["Kubernetes namespace dsa-ledger (restricted Pod Security)"]
-        SVC["Service :80"] --> P1 & P2
-        HPA["HPA: 2 to 6 replicas at 70% CPU"] -.-> DEP
-        PDB["PDB: at least 1 available"] -.-> DEP
+    subgraph K8s["Kubernetes namespace dsa-ledger, restricted Pod Security"]
+        SVC["Service :80"]
+        HPA["HPA: 2 to 6 replicas at 70% CPU"]
+        PDB["PDB: at least 1 available"]
+        CM["ConfigMap: endpoints, providers"]
+        SEC["Secret: DB password, JWT signing keys, API keys"]
         subgraph DEP["Deployment, rolling update, maxUnavailable 0"]
             P1["Pod: app, non-root, read-only rootfs,<br/>/tmp emptyDir, probes on /actuator/health"]
             P2["Pod"]
         end
-        CM["ConfigMap: endpoints, providers"] -.-> DEP
-        SEC["Secret: DB password, JWT signing keys, API keys"] -.-> DEP
+        SVC --> P1
+        SVC --> P2
+        HPA -.-> DEP
+        PDB -.-> DEP
+        CM -.-> DEP
+        SEC -.-> DEP
     end
-    P1 & P2 --> MPG[("Managed PostgreSQL + pgvector")]
-    P1 & P2 --> MR[("Managed Redis")]
-    P1 & P2 -.-> OT["OTel collector"]
+    MPG[("Managed PostgreSQL + pgvector")]
+    MR[("Managed Redis")]
+    OT["OTel collector"]
+    P1 --> MPG
+    P2 --> MPG
+    P1 --> MR
+    P2 --> MR
+    P1 -.-> OT
+    P2 -.-> OT
 ```
 
 - The image is built in three stages (build, model download with SHA-256 check, JRE runtime) and runs as user 10001.
