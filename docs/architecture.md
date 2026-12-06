@@ -1,15 +1,17 @@
-# dsa-ledger architecture, area by area
+# dsa-ledger architecture
 
-Each section is one area of the system with its diagram and the rules it follows. The diagrams are Mermaid; GitHub renders them on the page. Class and file names point at the code that implements each part.
+Each section covers one area: a diagram, then the rules the code follows. Diagrams are Mermaid, which GitHub renders. Class and file names point at the code.
 
 1. [System overview](#1-system-overview)
-2. [Security](#2-security)
-3. [Login and sessions](#3-login-and-sessions)
-4. [Internal calls: how a request moves through the code](#4-internal-calls)
+2. [How a request moves through the code](#2-how-a-request-moves-through-the-code)
+3. [Security](#3-security)
+4. [Login and sessions](#4-login-and-sessions)
 5. [Background jobs](#5-background-jobs)
 6. [Leaderboard](#6-leaderboard)
-7. [Lecture Q&A (RAG)](#7-lecture-qa-rag)
-8. [Deployment](#8-deployment)
+7. [Lecture Q&A and the assistant](#7-lecture-qa-and-the-assistant)
+8. [Observability](#8-observability)
+9. [Data model and migrations](#9-data-model-and-migrations)
+10. [Deployment](#10-deployment)
 
 ---
 
@@ -30,19 +32,106 @@ flowchart LR
     end
 
     A1 & A2 --> PG[("PostgreSQL 16 + pgvector<br/>source of truth, job queue,<br/>vector + full-text index, ShedLock")]
-    A1 & A2 --> R[("Redis<br/>leaderboard sorted set, rate-limit<br/>and login state, question caches")]
+    A1 & A2 --> R[("Redis<br/>leaderboard index, rate-limit and<br/>login state, session cache, question caches")]
     W1 & W2 -->|"circuit breaker + rate limit"| LC["leetcode.com GraphQL"]
     A1 & A2 -.->|"OTLP traces"| J["Jaeger / collector"]
-    A1 & A2 -.->|"only if configured"| LLM["LLM / embedding API"]
+    A1 & A2 -.->|"only if configured,<br/>circuit breaker"| LLM["LLM / embedding API"]
 ```
 
-- Every replica is identical and stateless: any replica can serve any request, and every replica runs a job worker.
-- **Postgres is the only source of truth.** Redis holds data that can be rebuilt from Postgres (the leaderboard, cached session versions) or that is short-lived (rate-limit and login-backoff counters, question embeddings and answers). Losing Redis degrades speed, not correctness.
-- External calls (LeetCode, an LLM) never happen inside a database transaction.
+- Every replica is identical and stateless. Any replica serves any request, and every replica runs a job worker.
+- **PostgreSQL is the only source of truth.** Redis holds data that can be rebuilt from PostgreSQL (the leaderboard, cached session versions) or that is short-lived (rate-limit and login-backoff counters, question embeddings and answers). Losing Redis makes things slower or looser, never wrong.
+- External calls (LeetCode, an LLM, an embedding API) never happen inside a database transaction.
+- The code is one Spring Boot service in 18 packages: `auth`, `user`, `audit`, `mail` (accounts); `problem`, `progress`, `cohort`, `leaderboard`, `insights`, `sync` (practice); `rag`, `agent`, `ai` (lectures and AI); `jobs`, `ratelimit`, `idempotency`, `web`, `config` (infrastructure).
 
 ---
 
-## 2. Security
+## 2. How a request moves through the code
+
+### One request, start to finish
+
+```mermaid
+flowchart TB
+    In["HTTP request"] --> RID["RequestIdFilter<br/>accept or create X-Request-Id, put it in the log MDC"]
+    RID --> OBS["Observation filter<br/>trace span, HTTP metrics"]
+    OBS --> SIZE["RequestSizeFilter<br/>413 over 1 MB (8 MB under /api/admin)"]
+    SIZE --> SEC["Spring Security chain<br/>CORS, bearer token, rate limit,<br/>forced password change, authorization"]
+    SEC --> IDEM["IdempotencyFilter<br/>POST with Idempotency-Key"]
+    IDEM --> DS["DispatcherServlet"]
+    DS --> CTRL["Controller<br/>validates the body, reads the user from the JWT"]
+    CTRL --> SVC["Service<br/>business rules, transaction boundary"]
+    SVC --> REPO["Repository<br/>JPA or JdbcTemplate"]
+    REPO --> PG[("PostgreSQL")]
+    SVC -. "after commit" .-> RED[("Redis")]
+    CTRL -- "exception" --> EH["ApiExceptionHandler<br/>RFC 9457 problem JSON with requestId"]
+```
+
+### Which package calls which
+
+```mermaid
+flowchart LR
+    subgraph web["HTTP layer"]
+        auth["auth"]
+        progress["progress"]
+        problem["problem"]
+        cohort["cohort"]
+        lbc["leaderboard API"]
+        insights["insights API"]
+        lectures["rag API"]
+        jobsapi["jobs API"]
+    end
+    subgraph core["Domain services"]
+        score["ScoreService"]
+        lbs["LeaderboardService"]
+        sync["LeetCodeSyncService"]
+        lsvc["LectureService"]
+        agent["LectureAgent + tools"]
+        reports["ProgressReports"]
+    end
+    subgraph infra["Infrastructure"]
+        queue["JobQueue + JobWorker"]
+        gw["LeetCodeGateway"]
+        ai["EmbeddingClient / LlmClient<br/>(ObservedLlmClient)"]
+        cache["RagCache"]
+        idx["LeaderboardIndex"]
+    end
+
+    progress --> score
+    progress --> sync
+    problem --> score
+    cohort --> lbs
+    lbc --> lbs
+    insights --> reports
+    insights --> ai
+    lectures --> agent
+    lectures --> lsvc
+    agent --> lsvc
+    agent --> reports
+    agent --> ai
+    sync --> score
+    sync --> queue
+    sync --> gw
+    lsvc --> queue
+    lsvc --> ai
+    lsvc --> cache
+    score --> idx
+    lbs --> idx
+    queue --> sync
+    queue --> lsvc
+```
+
+`queue → sync` and `queue → lsvc` are job handlers (`LeetCodeSyncJob`, `LectureIndexJob`). The queue knows neither service; it only calls the `JobHandler` interface they implement.
+
+### Rules for internal calls
+
+- **Short transactions.** A transaction covers database work only. Slow work runs outside it: the LeetCode call in a sync, embedding in lecture indexing, every LLM call. The result is then swapped in by one short transaction.
+- **Derived data follows commits.** `ScoreService.recompute` must run inside the caller's transaction (`propagation = MANDATORY`), so a solve and its score commit together. Redis updates are after-commit callbacks, so Redis never shows a write that was rolled back. The RAG index version is raised in the same transaction as the chunk swap.
+- **Slow or failure-prone work goes through the queue.** A controller enqueues a job in the same transaction as its data and returns 202; the worker runs it with retries.
+- **External systems sit behind interfaces** (`LeetCodeClient`, `EmbeddingClient`, `LlmClient`, `AgentTool`), so tests replace them and configuration picks the provider.
+- **Errors have one exit.** Code throws `ApiException` with a status. `ApiExceptionHandler` turns it, Spring MVC's own errors, validation failures and anything unexpected into RFC 9457 problem JSON with the request ID. 401 and 403 raised before a controller are written the same way by `ProblemSecurityHandlers`.
+
+---
+
+## 3. Security
 
 ### Layers
 
@@ -54,17 +143,18 @@ flowchart TB
     end
     subgraph Chain["Spring Security filter chain, per request"]
         direction TB
-        F1["Bearer token check<br/>RS256 signature by kid, type,<br/>issuer, audience, payload, session"] --> F2["Rate limit<br/>GCRA in Redis"]
+        F1["Bearer token check<br/>RS256 signature by kid, type, issuer,<br/>audience, payload, session and version"] --> F2["Rate limit<br/>GCRA in Redis"]
         F2 --> F3["Authorization<br/>path rules, then a permission<br/>check on every staff method"]
     end
     subgraph App["Inside the app"]
         V["Body size limit, then Bean Validation<br/>on every request body; http(s) links only;<br/>password policy on sign-up"]
         O["Ownership checks:<br/>404 for cohorts and jobs you do not own"]
+        T["Assistant tools: read-only,<br/>run as the asker, arguments validated"]
         SQL["Parameterised SQL and JPA only"]
     end
     subgraph Data["Data at rest"]
-        P["Passwords: DelegatingPasswordEncoder<br/>{bcrypt} by default, swappable"]
-        RT["Refresh tokens: SHA-256 hash only"]
+        P["Passwords: DelegatingPasswordEncoder,<br/>{bcrypt} cost 12 by default"]
+        RT["Refresh and account tokens: SHA-256 hash only"]
         S["Secrets from env / k8s Secret, never in the image"]
     end
     Edge --> Chain --> App --> Data
@@ -74,11 +164,11 @@ flowchart TB
 
 | Rule | Paths |
 |---|---|
-| Public | `/`, static files, `/actuator/health/**`, `/actuator/info`, `/actuator/prometheus`, OpenAPI docs, `/api/auth/**`, `GET /api/problems/**`, `GET /api/topics`, `GET /api/leaderboard`, `GET /api/lectures` |
+| Public | `/`, static files, `/actuator/health/**`, `/actuator/info`, `/actuator/prometheus`, OpenAPI docs, `/api/auth/**`, `GET /.well-known/jwks.json`, `GET /api/problems/**`, `GET /api/topics`, `GET /api/leaderboard`, `GET /api/lectures` |
 | Staff roles (`MODERATOR`, `ADMIN`) | `/api/admin/**`, as a first gate; each method then checks its permission |
-| Any signed-in user | everything else |
+| Any signed-in user | everything else, including `POST /api/lectures/ask` |
 
-On top of these rules, resource ownership is checked in code: a cohort's board is visible to members only, and a job only to its owner or staff with `jobs:read`. Both answer 404 rather than 403, so IDs cannot be probed.
+Ownership is checked in code on top of these rules: a cohort's board is visible to members only, and a job to its owner or staff with `jobs:read`. Both answer 404 rather than 403, so IDs cannot be probed.
 
 ### Roles and permissions
 
@@ -93,46 +183,48 @@ Endpoints check permissions, never role names. Which role has which permission i
 | `users:manage` | Change roles | | | yes |
 | `audit:read` | Read the security audit log across accounts | | | yes |
 
-- A role grants `ROLE_<name>` plus one authority per permission. Every `/api/admin` method carries `@PreAuthorize("hasAuthority('<permission>')")` (method security), behind the path gate.
-- **Deny by default:** `RoleBasedAccessIntegrationTest` lists every `/api/admin` endpoint from Spring's handler mappings and fails if one has no permission check, or checks a permission that does not exist.
+- A role grants `ROLE_<name>` plus one authority per permission. Every `/api/admin` method carries `@PreAuthorize("hasAuthority('<permission>')")`, behind the path gate.
+- **Deny by default.** `RoleBasedAccessIntegrationTest` lists every `/api/admin` endpoint from Spring's handler mappings and fails if one has no permission check, or checks one that does not exist.
 - The database refuses any role but `USER`, `MODERATOR` and `ADMIN` (check constraint, V11).
-- Adding a role is a new `Role` constant with its permissions, plus the check constraint.
 
 ### Threats and the control for each
 
 | Threat | Control | Where |
 |---|---|---|
-| Password guessing, account spam | 10 requests/min per IP on login, register and password change (refresh has its own 60/min bucket, since page loads refresh); same 401 for unknown user and wrong password | `RateLimitFilter`, `PasswordAuthenticator` |
+| Password guessing, account spam | 10 requests/min per IP on login, register and password endpoints; same 401 for unknown user and wrong password | `RateLimitFilter`, `PasswordAuthenticator` |
 | Guessing one account from many IPs | Per-account backoff: 5 failures free, then 30 s doubling to 15 min; password not checked while locked; unknown names lock the same way | `LoginThrottle` |
-| Lost password | Reset link to a verified email only; same 202 for any address; 3 requests per address per hour; single-use token, SHA-256 at rest, 30 min; resetting ends every session and mails a notice | `AccountRecoveryService`, `AccountTokens`, `AccountEmailJob` |
-| Lost or stolen device | Session list with IP and user agent; end one session, all others, or all; the session's access token is refused at once | `SessionController`, `TokenVersionValidator` |
+| Weak or common passwords | At least 10 characters, at most 72 bytes, not on the blocklist (also after stripping digits and symbols around it and undoing swaps like `@`→`a`), not containing the username, not one repeated character | `PasswordPolicy`, `@ValidPassword` |
 | Passwords known from other breaches | Checked against Have I Been Pwned with k-anonymity (5 hex characters of the SHA-1 leave the server); fails open | `BreachedPasswords` |
 | Weak or leaked bootstrap admin password | Startup fails if it breaks the policy; the admin's first token can only change the password | `AdminBootstrap`, `PasswordChangeRequiredFilter` |
-| Unnoticed account attacks, disputes | Append-only audit table of logins, failures, lockouts, password, email and session changes, token reuse, with IP, user agent and request ID | `SecurityAudit` |
-| Instructions planted in a transcript (prompt injection) | Assistant tools are read-only and run as the asking user; tool arguments validated; the system prompt marks tool results as data; loop capped at 5 turns and 8 calls | `LectureAgent`, `ToolArgs` |
-| Stolen session after a password leak | Changing the password needs the current one, revokes every refresh token and raises the token version, so all access tokens stop working at once | `PasswordChangeService`, `TokenVersionValidator` |
-| Stolen access token | Expires in 15 minutes; never stored server-side | `TokenService` |
+| Lost password | Reset link to a verified email only; same 202 for any address; 3 requests per address per hour; single-use token, SHA-256 at rest, 30 min; resetting ends every session and mails a notice | `AccountRecoveryService`, `AccountTokens`, `AccountEmailJob` |
+| Database leak exposing sessions or passwords | Only SHA-256 hashes of refresh and account tokens are stored; passwords are salted bcrypt (cost 12) with an `{id}` prefix | V6, V7, V9, `PasswordConfig` |
+| Token forgery | RS256 keys picked by `kid`; only RS256 accepted (no `none`, no HMAC); header type `at+jwt`; issuer and audience required; payload shape checked | `JwtKeys`, `SecurityConfig.jwtDecoder`, `AccessTokenClaimsValidator` |
+| Stolen access token | Expires in 15 minutes; ending its session or changing the password stops it at once | `TokenService`, `TokenVersionValidator` |
 | Stolen refresh token | Single use; replaying a used one revokes the whole login family | `RefreshTokenService` |
-| Database leak exposing sessions | Only SHA-256 hashes of refresh tokens are stored; passwords are salted bcrypt (cost 12) with an `{id}` prefix | V6 and V7 migrations, `PasswordConfig` |
-| Weak or common passwords | At least 10 characters, at most 72 bytes, not on the blocklist (also after removing digits and symbols around it and undoing swaps like `@`→`a`), not containing the username, not one repeated character | `PasswordPolicy`, `@ValidPassword` |
-| Leaking internals in errors | Every failure, including 401/403 from the security chain, is problem JSON with a fixed message and a `requestId`; stack traces only in logs | `ApiExceptionHandler`, `ProblemSecurityHandlers` |
-| Token forgery | RS256 asymmetric signing keys picked by `kid`; only RS256 accepted (no `none`, no HMAC); header type `at+jwt`; issuer and audience required; payload shape checked | `JwtKeys`, `SecurityConfig.jwtDecoder`, `AccessTokenClaimsValidator` |
-| Another service needing to verify tokens | Public keys at `/.well-known/jwks.json`; the private key never leaves this service | `JwksController` |
-| A new admin endpoint shipped without a check | Method-level permission check on every staff endpoint, behind the path gate; a test fails if any `/api/admin` method lacks one | `@PreAuthorize`, `RoleBasedAccessIntegrationTest` |
+| Session that never ends | Absolute limit of 30 days from login, copied onto every rotated token | `RefreshTokenService`, V10 |
+| Lost or stolen device | Session list with IP and user agent; end one session, all others, or all | `SessionController`, `TokenVersionValidator` |
+| Stolen session after a password leak | Changing the password needs the current one, revokes every refresh token and raises the token version | `PasswordChangeService` |
 | Demoted admin keeps rights until token expiry | Authorization uses the role in the database (cached 60 s, bumped on change); a role change also ends the user's access tokens | `TokenVersionValidator`, `UserAdminController` |
-| Cost abuse of the LLM | Questions limited to 30/min per user | `RateLimitFilter` |
-| Flooding writes or costly endpoints | Every write under `/api` limited per user (120/min); problem import, lecture ingest and reindex, and LeetCode sync have tighter route limits | `RateLimitFilter`, `dsaledger.rate-limit.routes` |
-| Faking the client IP to dodge per-IP limits | `X-Forwarded-For` honored only from `TRUSTED_PROXIES` (default loopback); anyone else's header is ignored | Tomcat `RemoteIpValve`, `server.tomcat.remoteip.internal-proxies` |
-| Duplicate writes from client retries | `Idempotency-Key` replays the first response | `IdempotencyFilter` |
-| CSRF | Not applicable: no cookies, bearer tokens only, so CSRF protection is off | `SecurityConfig` |
-| XSS in the web page | All server text is inserted with `textContent`, never `innerHTML`. A strict Content-Security-Policy runs only this origin's script file, so injected or inline script does not run. The refresh token is an httpOnly cookie script cannot read, and the access token lives in memory only | `static/app.js`, `SecurityHeaders`, `RefreshCookie` |
-| Clickjacking, leaking the page URL to linked sites, other sites holding our window | `frame-ancestors 'none'` and `X-Frame-Options: DENY`; `Referrer-Policy: no-referrer`; `Cross-Origin-Opener-Policy` and `-Resource-Policy: same-origin` | `SecurityHeaders` |
-| Other sites calling the API from a user's browser | CORS only for listed origins (none by default), without credentials; the cookie header `X-Token-Transport` is never allowed cross-origin | `CorsConfig` |
+| A new admin endpoint shipped without a check | Method-level permission check on every staff endpoint; a test fails if any lacks one | `@PreAuthorize`, `RoleBasedAccessIntegrationTest` |
+| Another service needing to verify tokens | Public keys at `/.well-known/jwks.json`; private keys never leave this service | `JwksController` |
+| CSRF on the refresh cookie | The cookie is `SameSite=Strict`, scoped to `/api/auth`, and used only with the `X-Token-Transport: cookie` header (which needs a CORS preflight this server never grants), a matching `Origin` and no `Sec-Fetch-Site: cross-site`. Every other endpoint takes a bearer header, which browsers never send by themselves, so Spring's CSRF tokens are off | `RefreshCookie`, `SecurityConfig` |
+| XSS in the web page | Server text goes in with `textContent`, never `innerHTML`; a strict Content-Security-Policy runs only this origin's script file; the refresh token is an httpOnly cookie; the access token lives in memory only | `static/app.js`, `SecurityHeaders`, `RefreshCookie` |
+| Script links (`javascript:`, `data:`) planted in a problem or lecture URL | Only absolute `http(s)` URLs with a host and no user info are accepted; the database refuses other schemes (V12); links read back are filtered again; the page drops any non-http(s) `href` | `@WebUrl`, `WebUrls`, V12, `safeUrl` in `app.js` |
+| Clickjacking, leaking the page URL, other sites holding our window | `frame-ancestors 'none'` and `X-Frame-Options: DENY`; `Referrer-Policy: no-referrer`; `Cross-Origin-Opener-Policy` and `-Resource-Policy: same-origin` | `SecurityHeaders` |
 | A downgrade to plain HTTP | HSTS for one year on every HTTPS response (HTTPS as reported by a trusted proxy) | `SecurityHeaders` |
-| Script links (`javascript:`, `data:`) planted in a problem or lecture URL | Only absolute `http(s)` URLs with a host and no user info are accepted; the database refuses other schemes (V12); links read back are filtered again; the web page drops any non-http(s) `href` | `@WebUrl`, `WebUrls`, V12 migration, `safeUrl` in `app.js` |
-| Huge request bodies exhausting memory | Bodies over 1 MB (8 MB under `/api/admin`) get 413: at once when `Content-Length` says so, else as soon as the count passes the limit | `RequestSizeFilter` |
-| CSRF on the refresh cookie | The cookie is `SameSite=Strict`, scoped to `/api/auth`, and used only with the `X-Token-Transport: cookie` header (which needs a CORS preflight this server never grants), a matching `Origin` and no `Sec-Fetch-Site: cross-site` | `RefreshCookie` |
-| Session that never ends | Absolute limit of 30 days from login, copied onto every rotated token; no token outlives it | `RefreshTokenService`, V10 migration |
+| Other sites calling the API from a user's browser | CORS only for listed origins (none by default), without credentials; `X-Token-Transport` never allowed cross-origin | `CorsConfig` |
+| Huge request bodies exhausting memory | Over 1 MB (8 MB under `/api/admin`) gets 413: at once when `Content-Length` says so, else as soon as the count passes the limit | `RequestSizeFilter` |
+| Flooding writes or costly endpoints | Every write under `/api` limited per user (120/min); problem import, lecture ingest and reindex, and LeetCode sync have tighter route limits | `RateLimitFilter`, `dsaledger.rate-limit.routes` |
+| Faking the client IP to dodge per-IP limits | `X-Forwarded-For` honored only from `TRUSTED_PROXIES`; anyone else's header is ignored | Tomcat `RemoteIpValve` |
+| Duplicate writes from client retries | `Idempotency-Key` replays the first response | `IdempotencyFilter` |
+| Leaking internals in errors | Every failure is problem JSON with a fixed message and a `requestId`; stack traces only in logs | `ApiExceptionHandler`, `ProblemSecurityHandlers` |
+| Instructions planted in a transcript (prompt injection) | Assistant tools are read-only and run as the asking user; arguments validated; the system prompt marks tool results as data; loop capped at 5 turns, 8 calls and 30 s | `LectureAgent`, `ToolArgs` |
+| Cost abuse of the LLM | Questions limited to 30/min per user; each question bounded in turns, tool calls and time; a circuit breaker stops calls to a failing provider | `RateLimitFilter`, `LectureAgent`, `ObservedLlmClient` |
+| Holding another site's credentials | LeetCode is read by public username only, no session cookie | `LeetCodeGraphQlClient` |
+| Unnoticed account attacks, disputes | Append-only audit table of logins, failures, lockouts, password, email and session changes, token reuse and staff actions, with IP, user agent and request ID | `SecurityAudit` |
+| Container breakout | Non-root user 10001, read-only root filesystem, all capabilities dropped, restricted Pod Security | `Dockerfile`, `deploy/k8s` |
+
+Known gaps are in the README's Limitations: an XSS bug that got past the CSP could still use the in-memory access token while the page is open, and the metrics and Swagger endpoints are public, so they must sit behind a private network.
 
 ### Access tokens
 
@@ -140,81 +232,54 @@ Access tokens follow the JWT access-token profile (RFC 9068).
 
 **Header:** `alg: RS256`, `kid` of the signing key, `typ: at+jwt`.
 
-**Payload:**
-
 | Claim | Meaning |
 |---|---|
 | `iss`, `aud` | Issuer and the API it is for (`JWT_ISSUER`, `JWT_AUDIENCE`) |
-| `sub`, `username`, `role` | The user. `role` is informational only (see below) |
+| `sub`, `username`, `role` | The user. `role` is informational only (see step 5) |
 | `sid` | Session (refresh-token family) |
 | `tv` | Token version |
 | `pcr` | Present only when the password must be changed |
 | `jti`, `iat`, `exp` | Unique id and a 15-minute lifetime |
 
-The payload is only encoded, not encrypted, so it carries nothing private: no email and no password data.
+The payload is encoded, not encrypted, so it carries nothing private: no email and no password data. Every request runs these checks in order:
 
-Every request runs these checks in order:
-
-1. **Signature** (`SecurityConfig.jwtProcessor`, Nimbus):
-   - The key is chosen by `kid` among the configured keys.
-   - The algorithm must be one those keys use: an unsigned `alg: none` token, or an HS256 token keyed with the public key, is refused.
-   - The header type must be `at+jwt`.
-2. **Time and issuer:** `exp` and `nbf` with 60 s clock skew, and `iss` must match.
+1. **Signature** (`SecurityConfig.jwtProcessor`, Nimbus): the key is chosen by `kid`; the algorithm must be one those keys use, so `alg: none` or an HS256 token keyed with the public key is refused; the header type must be `at+jwt`.
+2. **Time and issuer:** `exp` and `nbf` with 60 s clock skew; `iss` must match.
 3. **Audience:** `aud` must contain this API.
-4. **Payload shape** (`AccessTokenClaimsValidator`):
-   - `sub` is a numeric id and `role` is a known role.
-   - `sid` is a UUID, `tv` is a number, and `jti` and `username` are present.
-   - The lifetime is no longer than this service issues, and `iat` is not in the future.
-5. **Session and version** (`TokenVersionValidator`): the session must not have been ended, and `tv` must be current. The same lookup returns the user's role from the database, and that role decides authorization. A token that claims `ADMIN` gets nothing extra, and a demoted admin loses admin rights on the next request.
+4. **Payload shape** (`AccessTokenClaimsValidator`): `sub` is a numeric id, `role` a known role, `sid` a UUID, `tv` a number, `jti` and `username` present; the lifetime is no longer than this service issues and `iat` is not in the future.
+5. **Session and version** (`TokenVersionValidator`): the session must not have been ended and `tv` must be current. One Redis `MGET` reads both (PostgreSQL if Redis is down). The same lookup returns the user's role from the database, and that role decides authorization: a token claiming `ADMIN` gets nothing extra, and a demoted admin loses rights on the next request.
 
 ### Signing keys
 
-- `JWT_SIGNING_KEYS` (or `JWT_SIGNING_KEYS_FILE`) is a JWK Set of private RSA keys for RS256. Each key needs a `kid`. `java -jar app.jar generate-signing-key` prints a new 3072-bit key; existing keys of 2048 bits or more are accepted. Startup refuses EC and symmetric keys, public-only keys, keys without a `kid`, RSA keys under 2048 bits and duplicate ids. RS256 was chosen because every JWT library and gateway can verify it.
+- `JWT_SIGNING_KEYS` (or `JWT_SIGNING_KEYS_FILE`) is a JWK Set of private RSA keys. Each needs a `kid`. `java -jar app.jar generate-signing-key` prints a new 3072-bit key; keys of 2048 bits or more are accepted. Startup refuses EC and symmetric keys, public-only keys, keys without a `kid`, RSA keys under 2048 bits and duplicate ids.
 - `JWT_ACTIVE_KEY_ID` picks the signing key (default: the first). Every key in the set verifies.
-- **Rotation:**
-  1. Add the new key and deploy.
-  2. Set it as `JWT_ACTIVE_KEY_ID` and deploy.
-  3. After 20 minutes (15-minute tokens plus the 5-minute JWKS cache), remove the old key.
-
-  No user is logged out at any step.
+- **Rotation:** add the new key and deploy; make it `JWT_ACTIVE_KEY_ID` and deploy; after 20 minutes (15-minute tokens plus the 5-minute JWKS cache) remove the old key. Nobody is logged out at any step.
 - `GET /.well-known/jwks.json` serves the public halves, cached for 5 minutes.
-- Without keys the app refuses to start, unless `JWT_ALLOW_GENERATED_KEY=true`. Compose and the tests set that flag; it generates a temporary key that changes on restart. Clients then simply refresh, since refresh tokens are opaque and stored in the database.
-
-### Roles
-
-`PUT /api/admin/users/{id}/role` sets a user's role to `USER`, `MODERATOR` or `ADMIN` (needs `users:manage`).
-
-- The change raises the user's token version, so their current access tokens stop working. Their refresh token stays valid, and the next refresh carries the new role.
-- The last admin cannot be demoted: the check locks the admin rows.
-- Each change is recorded as `ROLE_CHANGED`, including who made it.
-- Staff actions are recorded too, against the staff member who did them, with the target in the details: `PROBLEMS_IMPORTED`, `PROBLEM_DELETED`, `LECTURE_ADDED`, `LECTURES_REINDEXED`, `LECTURE_DELETED`, `JOB_RETRIED`.
+- **Without keys the app refuses to start,** unless `JWT_ALLOW_GENERATED_KEY=true`. Only Compose and the tests set it; it generates a temporary key that changes on restart, and clients simply refresh.
 
 ### Password storage
 
-Spring Security's `PasswordEncoder` interface hides the algorithm. The bean is a `DelegatingPasswordEncoder`, so each stored hash starts with the id of the algorithm that made it, for example `{bcrypt}$2a$12$...`.
+The bean is a `DelegatingPasswordEncoder`, so each stored hash starts with the id of the algorithm that made it, for example `{bcrypt}$2a$12$...`.
 
-- `PASSWORD_ENCODER` picks the algorithm for new hashes: `bcrypt` (default), `argon2`, `pbkdf2` or `scrypt`. Changing it needs no migration: old hashes keep verifying with their own prefix.
-- On each successful login, `upgradeEncoding` checks whether the stored hash uses the current algorithm and cost. If not, the password, known for that moment, is re-hashed and saved (`dsaledger.auth.password_rehash` counts these). A failed login never changes the hash.
-- Hashes stored before V7 had no prefix. V7 adds `{bcrypt}`, and unprefixed values still verify as bcrypt.
-- Login goes through `DaoAuthenticationProvider`. For an unknown username it still runs one hash check, so response time does not reveal which usernames exist.
-- Work factors follow the OWASP Password Storage Cheat Sheet: bcrypt cost 12 (startup fails below 10), Argon2id 19 MiB / 2 iterations / 1 lane, PBKDF2-SHA256 600,000 iterations, scrypt N=2^16 r=8 p=2. Raising one later is safe: weaker stored hashes are redone at the next login.
-- A re-hash at login only replaces the hash it verified (`UPDATE ... WHERE password_hash = old`), so it can never undo a password change that happened at the same moment.
+- `PASSWORD_ENCODER` picks the algorithm for new hashes: `bcrypt` (default), `argon2`, `pbkdf2` or `scrypt`. Old hashes keep verifying with their own prefix, so switching needs no migration.
+- On each successful login, a hash made with an older algorithm or cost is redone and saved (`dsaledger.auth.password_rehash`). The update only replaces the hash it verified (`WHERE password_hash = old`), so it cannot undo a concurrent password change.
+- For an unknown username, login still runs one hash check, so timing does not reveal which usernames exist.
+- Work factors follow the OWASP Password Storage Cheat Sheet: bcrypt cost 12 (startup fails below 10), Argon2id 19 MiB / 2 iterations / 1 lane, PBKDF2-SHA256 600,000 iterations, scrypt N=2^16 r=8 p=2.
 
 ### Rate limits
 
-`RateLimitFilter` picks at most one rule per request, first match wins:
+`RateLimitFilter` applies at most one rule per request, first match wins. Each rule is GCRA in a Redis Lua script: one timestamp per client and rule, an exact `Retry-After`, Redis's clock for every replica. If Redis is unreachable, each replica runs the same algorithm in memory.
 
 | Order | Rule | Applies to | Counted per | Default |
 |---|---|---|---|---|
 | 1 | Routes (`dsaledger.rate-limit.routes`) | a method and path pattern each | user or IP | `problem-import` 5/min, `lecture-ingest` 10/min, `lecture-reindex` 2/min, `leetcode-sync` 4/min |
 | 2 | `auth` | login, register, password reset and change, email change and verification | IP | 10/min |
 | 3 | `refresh` | `POST /api/auth/refresh` | IP | 60/min, burst 20 |
-| 4 | `ask` | `POST /api/lectures/ask` | user | 30/min |
+| 4 | `ask` | `POST /api/lectures/ask` | user | 30/min, burst 10 |
 | 5 | `write` | any other POST, PUT, PATCH or DELETE under `/api` | user (IP when signed out) | 120/min, burst 60 |
 
-- Reads are not limited unless a route says so. A route can name any method, or `*`.
-- A route looks like `{name, method, path, key: user|ip, per-minute, burst}`. Startup fails on a route without a name, a path or a positive limit.
-- **Client IP.** Tomcat replaces the connection address with the `X-Forwarded-For` address only when the connection comes from a proxy matching `TRUSTED_PROXIES`. The default is loopback, which suits Compose, where clients connect directly. Behind an ingress, set it to the ingress controller's addresses and let only the ingress reach the pods; otherwise every client shares the ingress's IP in the per-IP limits.
+- Reads are not limited unless a route says so.
+- **Client IP.** Tomcat uses the `X-Forwarded-For` address only when the connection comes from a proxy matching `TRUSTED_PROXIES` (default loopback, which suits Compose). Behind an ingress, set it to the ingress controller's addresses and let only the ingress reach the pods.
 
 ### Browser security headers
 
@@ -222,65 +287,51 @@ Spring Security's `PasswordEncoder` interface hides the algorithm. The bean is a
 
 | Header | Value | Why |
 |---|---|---|
-| `Content-Security-Policy` | `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` | Only this origin's script and stylesheet run, and the page can only call this API. An injected `<script>`, inline handler or `javascript:` link does nothing |
-| `Content-Security-Policy` on `/swagger-ui/**`, `/v3/api-docs/**` | the same, plus `'unsafe-inline'` for styles only | Swagger UI styles elements inline; its scripts are still files from this origin |
-| `Strict-Transport-Security` | `max-age=31536000` | Browsers use HTTPS only for a year. Sent on HTTPS requests only; behind the ingress that is a request a trusted proxy marked `X-Forwarded-Proto: https`. No `includeSubDomains`, since the app may not own its domain's other hosts |
+| `Content-Security-Policy` | `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` | Only this origin's script and stylesheet run, and the page can only call this API |
+| `Content-Security-Policy` on Swagger UI and `/v3/api-docs/**` | the same, plus `'unsafe-inline'` for styles only | Swagger UI styles elements inline; its scripts are still files from this origin |
+| `Strict-Transport-Security` | `max-age=31536000` | HTTPS only for a year. Sent on HTTPS requests only (as marked by a trusted proxy). No `includeSubDomains`, since the app may not own its domain's other hosts |
 | `Referrer-Policy` | `no-referrer` | Opening a problem or lecture link tells that site nothing |
 | `Permissions-Policy` | camera, microphone, geolocation, payment, USB and others set to `()` | Injected code cannot ask for features the page never uses |
-| `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy` | `same-origin` | Other sites cannot keep a handle on our window or embed our responses |
+| `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy` | `same-origin` | Other sites cannot hold our window or embed our responses |
 
-- The web page keeps no inline script, style or event handler, and a test fails if one is added.
+The web page has no inline script, style or event handler, and a test fails if one is added.
 
 ### CORS
 
-`CorsConfig` lets a frontend on another origin (a separate SPA, a dev server) call the API. It is off until `CORS_ALLOWED_ORIGINS` lists origins.
+`CorsConfig` lets a frontend on another origin call the API. It is off until `CORS_ALLOWED_ORIGINS` lists origins.
 
-- Only the exact origins listed, for `/api/**` and the JWKS endpoint. A preflight or request from any other origin gets 403. Startup fails on a wildcard, a path or a non-http(s) origin.
-- Methods `GET`, `POST`, `PUT`, `PATCH`, `DELETE`; request headers `Authorization`, `Content-Type`, `Idempotency-Key`, `X-Request-Id`; exposed `Retry-After`, `X-Request-Id`, `Idempotent-Replayed`, `Location`. Preflights are cached for an hour.
-- **No credentials.** A cross-origin frontend sends the bearer token and keeps its refresh token in the body flow. Browsers never pair the refresh cookie with a cross-origin response.
-- **`X-Token-Transport` is never allowed,** so the cookie flow stays same-origin: its CSRF defence relies on that preflight failing, and `CorsIntegrationTest` checks it does, even for an allowed origin.
+- Exact origins only, for `/api/**` and the JWKS endpoint; any other origin gets 403. Startup fails on a wildcard, a path or a non-http(s) origin.
+- Methods `GET`, `POST`, `PUT`, `PATCH`, `DELETE`; request headers `Authorization`, `Content-Type`, `Idempotency-Key`, `X-Request-Id`; exposed `Retry-After`, `X-Request-Id`, `Idempotent-Replayed`, `Location`; preflights cached for an hour.
+- **No credentials,** and **`X-Token-Transport` is never allowed,** so the refresh cookie stays same-origin. `CorsIntegrationTest` checks that preflight fails even for an allowed origin.
 
 ### Login backoff
 
-The per-IP rate limit stops one client from guessing quickly. `LoginThrottle` stops many clients from sharing the work against one account.
+The per-IP rate limit stops one client guessing quickly; `LoginThrottle` stops many clients sharing the work against one account.
 
-- Wrong passwords are counted per account name (lower-cased, then hashed, in Redis). The first 5 in a row cost nothing. Each further one locks the name for 30 s, then 1, 2, 4, 8 min, capped at 15 min. The count is forgotten after 15 minutes of quiet, and a successful login clears it.
-- While a name is locked, login returns 429 with `Retry-After` and the password is not checked, so guesses during a lock teach the attacker nothing.
-- Names that do not exist are counted the same way, so a lockout does not reveal that an account exists.
-- It is a backoff, not a permanent lock: an attacker can slow a victim's login down but cannot disable the account, and no admin unlock is needed.
-- If Redis is down, the counts are kept in memory per instance (weaker by the replica count, but still on).
+- Wrong passwords are counted per account name (lower-cased, hashed, in Redis). The first 5 in a row are free; each further one locks the name for 30 s, then 1, 2, 4, 8 min, capped at 15 min. The count is forgotten after 15 quiet minutes, and a successful login clears it.
+- While a name is locked, login returns 429 with `Retry-After` and the password is not checked.
+- Names that do not exist are counted the same way, so a lockout reveals nothing.
+- It slows an attacker down but cannot disable an account, and no admin unlock is needed. Without Redis, counts are kept per instance.
 
-### Password change and ending sessions
+### Password change and sessions
 
-`POST /api/me/password` takes the current and the new password.
+`POST /api/me/password` takes the current and the new password:
 
-1. The current password is checked through the same path as login, so wrong guesses count towards the backoff. A stolen access token alone cannot change the password.
+1. The current password is checked through the login path, so wrong guesses count towards the backoff. A stolen access token alone cannot change the password.
 2. The new password must pass the policy and differ from the current one.
-3. One short transaction stores the new hash, raises `app_user.token_version`, revokes every refresh token of the user and starts one new session, which is returned.
+3. One transaction stores the new hash, raises `app_user.token_version`, revokes every refresh token of the user and starts one new session, which is returned.
 
-Access tokens carry the version they were issued under (the `tv` claim). `TokenVersionValidator` runs inside JWT decoding on every request and refuses a token whose version is lower than the user's current one. The current version is cached in Redis for 60 s, and the cache only ever moves up (a Lua compare-and-set), so a slow reader cannot put an old version back. Every token must carry the claim.
-| Holding another site's credentials | LeetCode is read by public username only, no session cookie | `LeetCodeGraphQlClient` |
-| Container breakout | Non-root user 10001, read-only root filesystem, all capabilities dropped, restricted Pod Security | `Dockerfile`, `deploy/k8s` |
+A session is one login on one device: a refresh-token family, recording the IP and user agent of its latest refresh. Access tokens carry it as `sid`.
 
-Known gaps are listed in the README's Limitations: an XSS bug that got past the CSP could still use the in-memory access token while the page is open, and the metrics endpoint is unauthenticated, so it must sit on a private network.
-
-
-### Sessions
-
-A session is one login on one device: a refresh-token family. Each family records the IP and user agent of its latest refresh. Access tokens carry the family as the `sid` claim.
-
-- **Two limits.** A refresh token unused for 14 days (`JWT_REFRESH_TTL`) expires. The whole session ends 30 days after login (`SESSION_MAX_AGE`), however often it refreshes: every token row carries `session_expires_at`, set at login and copied unchanged on rotation, and a token's own expiry never passes it.
-- `GET /api/me/sessions` lists active sessions, marks the current one and shows when each ends at the latest.
-- `DELETE /api/me/sessions/{id}` ends one session. `DELETE /api/me/sessions` ends all but the current one. `?all=true` ends all of them by raising the token version, which also stops tokens issued before sessions were tracked.
-- Ending a session revokes its refresh tokens and writes a Redis key for its `sid` that lives as long as an access token. `TokenVersionValidator` reads that key and the user's token version in one `MGET` per request, so the access token stops working at once. If Redis is down, both are read from PostgreSQL.
+- **Two limits.** A refresh token unused for 14 days (`JWT_REFRESH_TTL`) expires; the session ends 30 days after login (`SESSION_MAX_AGE`) however often it refreshes.
+- `GET /api/me/sessions` lists active sessions. `DELETE /api/me/sessions/{id}` ends one; `DELETE /api/me/sessions` ends all but the current one; `?all=true` ends all by raising the token version.
+- Ending a session revokes its refresh tokens and writes a Redis key for its `sid` that lives as long as an access token, so its access token stops working on the next request. The token version is cached in Redis for 60 s, and the cache only moves up (a Lua compare-and-set).
 
 ### Tokens in the browser
 
-- The web page sends `X-Token-Transport: cookie`. Login, register, refresh and password change then set the refresh token as a cookie (`HttpOnly; Secure; SameSite=Strict; Path=/api/auth`) and leave it out of the JSON. Other clients get it in the JSON as before.
-- The access token stays in a JavaScript variable, never in `localStorage`. A reload calls `/api/auth/refresh` with the cookie to get a new one.
-- Refresh and logout read the token from the body if one is given, else from the cookie. Using the cookie needs the `X-Token-Transport` header, an `Origin` of this server (or `APP_BASE_URL`) when one is sent, and no `Sec-Fetch-Site: cross-site`; otherwise 403. A failed cookie refresh and every logout clear the cookie.
-- Tabs share the cookie, so they take turns refreshing through a Web Lock (`navigator.locks`). Without it, two tabs could send the same token at once, and the second would look like a stolen copy and end the session.
-- Tokens a previous version left in `localStorage` are exchanged once for the cookie and then deleted.
+- The web page sends `X-Token-Transport: cookie`. Login, register, refresh and password change then set the refresh token as a cookie (`HttpOnly; Secure; SameSite=Strict; Path=/api/auth`) and leave it out of the JSON. Other clients get it in the JSON.
+- The access token stays in a JavaScript variable, never in `localStorage`. A reload refreshes with the cookie.
+- Tabs share the cookie, so they take turns refreshing through a Web Lock (`navigator.locks`); otherwise two tabs could send the same token and the second would look like a stolen copy.
 
 ### Forgotten password and email
 
@@ -307,32 +358,19 @@ sequenceDiagram
 ```
 
 - Mail is never sent inside a request. The job creates the token at send time, so the job table never holds a usable token, and the response takes the same time whether or not the address has an account.
-- The token goes in the URL fragment (`#reset-password=...`), which browsers do not send to servers or in `Referer` headers.
-- An address starts unverified, and only a verified one gets reset links. Only verified addresses must be unique, so claiming someone else's address blocks nobody.
-- Changing the email needs the current password and cancels links sent to the old address.
+- The token goes in the URL fragment (`#reset-password=...`), which browsers send neither to servers nor in `Referer`.
+- Only verified addresses get reset links, and only verified addresses must be unique. Changing the email needs the current password and cancels links sent to the old address.
 - `MAIL_PROVIDER=log` writes messages to the log for development. Compose uses Mailpit (UI on port 8025).
 
-### Breached passwords
+### Breached passwords, bootstrap admin, audit log
 
-On sign-up, password change and reset, a password that passes the local rules is checked against Have I Been Pwned's range API. Only the first 5 hex characters of its SHA-1 are sent. The service returns every suffix with that prefix, padded so all answers are about the same size, and the match is done locally. The call has a 2 s timeout and a circuit breaker. If it fails, the password is judged by the local rules only and `dsaledger.password.breach_check{outcome="error"}` counts it.
-
-### Bootstrap admin
-
-- `ADMIN_PASSWORD` must pass the password policy, or the application refuses to start. Compose has no default for it.
-- The admin is created with `password_change_required`. Its tokens carry the `pcr` claim. `PasswordChangeRequiredFilter` lets such a token read `GET /api/me` and call `POST /api/me/password`, and refuses everything else with 403. The change issues a normal token. `ADMIN_REQUIRE_PASSWORD_CHANGE=false` turns this off for automation.
-
-### Audit log
-
-`security_event` records each account-security event: type, user ID and the username as typed, IP, user agent, request ID, and JSON details.
-
-- Events: registration, login success, failure, lockout and lock rejection, logout, ending sessions, refresh token reuse, password change, reset request, completion and rejection, email change and verification, admin creation, role changes, and staff actions on content and jobs.
-- Each row is written in its own transaction, so a failed login is recorded although its request rolls back. A failed write is logged and counted but never fails the request.
-- A database trigger refuses `UPDATE`. A scheduled job deletes rows older than `AUDIT_RETENTION` (365 days by default).
-- Users read their own events at `GET /api/me/security-events`. Admins (`audit:read`) query all of them at `GET /api/admin/security-events`.
+- **Breached passwords.** On sign-up, password change and reset, a password that passes the local rules is checked against Have I Been Pwned's range API: only 5 hex characters of its SHA-1 are sent, the padded answer is matched locally, the call has a 2 s timeout and a circuit breaker, and a failure falls back to the local rules (`dsaledger.password.breach_check{outcome="error"}`).
+- **Bootstrap admin.** `ADMIN_PASSWORD` must pass the policy or the app does not start; Compose has no default. The admin's tokens carry `pcr`, and `PasswordChangeRequiredFilter` allows only `GET /api/me` and `POST /api/me/password` until it is changed.
+- **Audit log.** `security_event` records each account-security event and staff action with user, IP, user agent, request ID and JSON details. Each row is written in its own transaction (a failed login is recorded although its request rolls back); a failed write is counted but never fails the request. A trigger refuses `UPDATE`; rows older than `AUDIT_RETENTION` (365 days) are deleted nightly. Users read their own events at `GET /api/me/security-events`; admins query all at `GET /api/admin/security-events`.
 
 ---
 
-## 3. Login and sessions
+## 4. Login and sessions
 
 ### Register or log in
 
@@ -342,8 +380,8 @@ sequenceDiagram
     participant C as Client
     participant RL as RateLimitFilter
     participant A as AuthController
-    participant DB as Postgres
-    participant T as TokenService
+    participant LT as LoginThrottle
+    participant DB as PostgreSQL
     participant RT as RefreshTokenService
 
     C->>RL: POST /api/auth/login {username, password}
@@ -352,18 +390,21 @@ sequenceDiagram
         RL-->>C: 429 + Retry-After
     else allowed
         RL->>A: forward
-        A->>DB: find user (case-insensitive)
-        A->>A: PasswordEncoder.matches (dummy check for unknown users, same timing)
-        alt wrong user or password
-            A-->>C: 401 "invalid username or password"
-        else ok
-            A->>T: issue JWT (RS256, kid, sub, sid, tv, exp=15 min)
-            A->>RT: new family, random 256-bit token
-            RT->>DB: INSERT hash(token), family, expires in 14 days
-            opt hash uses an old algorithm or cost
-                A->>DB: store re-hashed password
+        A->>LT: is this name locked?
+        alt locked
+            A-->>C: 429 + Retry-After (password not checked)
+        else not locked
+            A->>DB: find user (case-insensitive)
+            A->>A: PasswordEncoder.matches (dummy check for unknown users)
+            alt wrong user or password
+                A->>LT: count the failure
+                A-->>C: 401 "invalid username or password"
+            else ok
+                A->>A: issue JWT (RS256, kid, sub, sid, tv, exp = 15 min)
+                A->>RT: new family, random 256-bit token
+                RT->>DB: INSERT hash(token), family, session_expires_at
+                A-->>C: {token, refreshToken, expiresIn: 900, username, role}
             end
-            A-->>C: {token, refreshToken, expiresIn: 900}
         end
     end
 ```
@@ -377,11 +418,11 @@ sequenceDiagram
     participant S as Security chain
     participant A as AuthController
     participant RT as RefreshTokenService
-    participant DB as Postgres
+    participant DB as PostgreSQL
 
     C->>S: GET /api/me, Authorization: Bearer JWT
-    S->>S: verify signature and expiry (no DB lookup)
-    S-->>C: 200 ... or 401 once the JWT has expired
+    S->>S: verify signature, claims, then session and version (one Redis MGET)
+    S-->>C: 200 ... or 401 once the JWT expired or its session ended
 
     C->>A: POST /api/auth/refresh {refreshToken: R1}
     A->>RT: rotate(R1)
@@ -397,9 +438,9 @@ sequenceDiagram
     end
 ```
 
-- The web page does this on its own, with the token in its cookie: on a 401 it refreshes once and retries the request. Concurrent calls share one refresh, since each refresh token works only once.
-- **Logout** (`POST /api/auth/logout`) revokes the family of the presented token: that login ends, and its access token stops working at once, while other devices (other families) stay signed in.
-- The row lock in `rotate` means two simultaneous refreshes with the same token cannot both succeed: the second one sees it used and revokes the family.
+- The web page refreshes on its own: on a 401 it refreshes once and retries. Concurrent calls share one refresh.
+- **Logout** revokes the family of the presented token: that login ends, other devices stay signed in.
+- The row lock in `rotate` means two simultaneous refreshes with one token cannot both succeed.
 
 ### Token family states
 
@@ -408,87 +449,11 @@ stateDiagram-v2
     [*] --> Active: login or register
     Active --> Used: refresh (next token issued)
     Used --> Revoked: used token presented again
-    Active --> Revoked: logout, or reuse elsewhere in the family
-    Active --> Expired: 14 days pass
+    Active --> Revoked: logout, session ended, password change, or reuse in the family
+    Active --> Expired: 14 idle days, or 30 days since login
     Revoked --> [*]
     Expired --> [*]: purged daily
 ```
-
----
-
-## 4. Internal calls
-
-### One request, start to finish
-
-```mermaid
-flowchart TB
-    In["HTTP request"] --> RID["RequestIdFilter<br/>accept or create X-Request-Id, put it in the log MDC"]
-    RID --> OBS["Observation filter<br/>starts the trace span, HTTP metrics"]
-    OBS --> SEC["Spring Security chain<br/>bearer token, rate limit, authorization"]
-    SEC --> IDEM["IdempotencyFilter<br/>only POST with Idempotency-Key"]
-    IDEM --> DS["DispatcherServlet"]
-    DS --> CTRL["Controller<br/>validates the body, reads the user from the JWT"]
-    CTRL --> SVC["Service<br/>business rules, transaction boundary"]
-    SVC --> REPO["Repository<br/>JPA or JdbcTemplate"]
-    REPO --> PG[("Postgres")]
-    SVC -. "after commit" .-> RED[("Redis")]
-    CTRL -- "exception" --> EH["ApiExceptionHandler<br/>RFC 9457 problem JSON with requestId"]
-```
-
-### Which package calls which
-
-```mermaid
-flowchart LR
-    subgraph web["HTTP layer"]
-        auth["auth"]
-        progress["progress"]
-        problem["problem"]
-        cohort["cohort"]
-        lbc["leaderboard API"]
-        insights["insights"]
-        lectures["rag API"]
-        jobsapi["jobs API"]
-    end
-    subgraph core["Domain services"]
-        score["ScoreService"]
-        lbs["LeaderboardService"]
-        sync["LeetCodeSyncService"]
-        lsvc["LectureService"]
-    end
-    subgraph infra["Infrastructure"]
-        queue["JobQueue + JobWorker"]
-        gw["LeetCodeGateway"]
-        ai["EmbeddingClient / LlmClient"]
-        idx["LeaderboardIndex"]
-    end
-
-    progress --> score
-    progress --> sync
-    problem --> score
-    cohort --> lbs
-    lbc --> lbs
-    insights --> ai
-    lectures --> lsvc
-    sync --> score
-    sync --> queue
-    sync --> gw
-    lsvc --> queue
-    lsvc --> ai
-    score --> idx
-    lbs --> idx
-    queue --> sync
-    queue --> lsvc
-```
-
-`queue → sync` and `queue → lsvc` are the job handlers (`LeetCodeSyncJob`, `LectureIndexJob`): the queue does not know about either service, it only calls the `JobHandler` interface they implement.
-
-### Rules for internal calls
-
-- **Short transactions.** A transaction covers only database work. Slow calls run outside it: the LeetCode HTTP call in a sync, and embedding in lecture indexing (work happens first, then one short transaction swaps the result in).
-- **Derived data follows commits.** `ScoreService.recompute` must run inside the caller's transaction (`propagation = MANDATORY`), so a solve and its score change commit together. The Redis update is registered as an after-commit callback, so Redis never shows a write that was rolled back.
-- **Work goes through the queue when it is slow or can fail.** A controller enqueues a job in the same transaction as its data and returns 202. The job worker runs it with retries.
-- **External systems sit behind interfaces** (`LeetCodeClient`, `EmbeddingClient`, `LlmClient`), so tests replace them and the provider is chosen by configuration.
-- **Errors have one exit.** Code throws `ApiException` with a status; `ApiExceptionHandler` (a `ResponseEntityExceptionHandler`) turns it, Spring MVC's own errors, validation failures and anything unexpected into RFC 9457 problem JSON with the request ID, so clients and logs can be matched. 401 and 403 raised before a controller is reached are written in the same format by `ProblemSecurityHandlers`.
 
 ---
 
@@ -515,7 +480,7 @@ stateDiagram-v2
 ```mermaid
 sequenceDiagram
     participant W1 as Worker, replica 1
-    participant DB as Postgres job table
+    participant DB as PostgreSQL job table
     participant W2 as Worker, replica 2
     participant H as Handler
 
@@ -531,10 +496,17 @@ sequenceDiagram
     W1->>DB: UPDATE status = DONE WHERE id = 1 AND locked_by = W1
 ```
 
-- Retry delay: `base × 2^(attempt − 1)`, capped at 10 minutes, then a random point in its upper half (equal jitter).
-- Only the lease holder can finish a job (`AND locked_by = ?`), so a worker that was presumed dead cannot overwrite a newer result.
+| Job type | Enqueued by | Does |
+|---|---|---|
+| `leetcode-sync` | `POST /api/me/sync`; every 6 h for linked users when `LEETCODE_SYNC_ENABLED` | Reads recent accepted submissions, records matches, recomputes the score |
+| `lecture-index` | `POST /api/admin/lectures`, reindex | Parses, chunks, embeds (reusing known vectors) and swaps a lecture's chunks |
+| `account-email` | registration with an email, password reset, email change | Creates the token and sends the mail |
+
+- Retry delay: `base × 2^(attempt − 1)` (base 5 s), capped at 10 minutes, then a random point in its upper half (equal jitter). 5 attempts by default.
+- Only the lease holder can finish a job (`AND locked_by = ?`), so a worker presumed dead cannot overwrite a newer result.
 - A partial unique index on `dedupe_key` allows one pending job per key: repeated "sync now" clicks return the same job.
-- Scheduled tasks (queue all syncs, leaderboard reconcile, purges) run under ShedLock: one replica per tick. The poll loop is not locked, so every replica takes jobs.
+- Scheduled tasks (queue all syncs, leaderboard reconcile, purges of jobs, tokens, idempotency keys and old audit rows) run under ShedLock: one replica per tick. The poll loop is not locked, so every replica takes jobs.
+- On shutdown the worker stops claiming and waits up to 20 s for running jobs; anything still running is taken over when its lease expires.
 
 ---
 
@@ -551,99 +523,163 @@ flowchart TB
     subgraph Read["Read path"]
         Q["GET /api/leaderboard, /me"] --> T{"Redis up?"}
         T -- yes --> ZR["ZREVRANGE top N,<br/>my rank = ZCOUNT(more points) + 1"]
-        T -- no --> SQLR["Same query on user_score in Postgres<br/>(counts a fallback metric)"]
+        T -- no --> SQLR["Same query on user_score in PostgreSQL<br/>(counts a fallback metric)"]
     end
 
     REC["Reconciler: at startup and every 10 min (ShedLock)"] --> TMP["Build temp key from user_score"] --> REN["RENAME over the live key (atomic)"]
 ```
 
-Ties share a rank (1, 2, 2, 4); among equal points, whoever reached the score first is listed first. Cohort boards come straight from SQL, since they are small and filtered by membership.
+Easy 1, Medium 3, Hard 5 points per solve. Ties share a rank (1, 2, 2, 4); among equal points, whoever reached the score first is listed first. Cohort boards come straight from SQL, since they are small and filtered by membership.
 
 ---
 
-## 7. Lecture Q&A (RAG)
+## 7. Lecture Q&A and the assistant
+
+### Indexing a lecture
 
 ```mermaid
 flowchart LR
-    subgraph Ingest["Ingest (admin, 202 + job)"]
-        T["VTT / SRT / text"] --> P["Parse timed cues"] --> C["Chunk ~600 chars, 120 overlap"]
-        C --> R{"Same text already embedded<br/>by this model? (SHA-256)"}
-        R -- yes --> RV["Reuse vector"]
-        R -- no --> E["Embed with MiniLM<br/>(ONNX, in-process)"]
-        RV & E --> W["One transaction:<br/>swap chunks, mark READY"]
-        W --> IV["Bump index version<br/>(drops cached answers)"]
-    end
-    subgraph Ask["Ask (user)"]
-        Q["Question"] --> AC{"Answer cached for<br/>this index version?"}
-        AC -- yes --> O
-        AC -- no --> M{"LLM with tools?"}
-        M -- yes --> AG["Agent loop: model calls tools,<br/>app runs them as the user"]
-        M -- no --> S["Search"]
-        AG --> S
-        S --> QE["Question embedding<br/>(Redis cache)"]
-        QE --> V["Vector top-k<br/>pgvector HNSW, cosine"]
-        S --> FT["Full-text top-k<br/>GIN on tsvector"]
-        V & FT --> F["Reciprocal Rank Fusion, k = 60"]
-        F --> AN{"LLM configured?"}
-        AN -- no / fails --> X["Quote best sentences"]
-        AN -- yes --> G["LLM answer with [S#] citations"]
-        X & G --> O["Sources with timestamp, deep link,<br/>rank in each search"]
-    end
-    W --> V
-    W --> FT
+    T["POST /api/admin/lectures<br/>VTT / SRT / text"] --> TX1["One transaction:<br/>lecture (PROCESSING), transcript, job"]
+    TX1 --> J["lecture-index job"]
+    J --> P["Parse timed cues"] --> C["Chunk: ~600 chars, cut at sentence ends,<br/>120 chars carried over"]
+    C --> R{"Text already embedded<br/>by this model? (SHA-256)"}
+    R -- yes --> RV["Reuse stored vector"]
+    R -- no --> E["Embed in batches of 32<br/>MiniLM on ONNX (default)"]
+    RV & E --> TX2["One transaction: delete old chunks,<br/>insert new, mark READY,<br/>raise rag_index_version"]
 ```
 
-### Assistant with tools (`agent` package)
+- The transcript is validated before anything is stored (bad input is a 400, not a failed job) and kept in `lecture_transcript`, so a lecture can be re-indexed after the embedding model changes.
+- Embedding runs outside a transaction. Questions never see a half-indexed lecture: the old chunks keep answering until the swap. If indexing fails for good, a lecture that already had chunks stays READY with the error shown; a new one is FAILED.
+- `lecture.embedding_model` records which model made a lecture's vectors. Vector search only compares chunks from the current model; `POST /api/admin/lectures/reindex` queues every lecture made with another.
+- **Embedders** (all 384 dimensions, checked at startup): `onnx` runs all-MiniLM-L6-v2 in the JVM (WordPiece tokenizer in Java, mean pooling over real tokens, L2-normalised); `hashing` hashes words and word pairs, no model needed; `openai` calls any OpenAI-compatible `/embeddings`.
 
-With a provider that supports tool calling, `POST /api/lectures/ask` runs `LectureAgent` instead of the one-shot answer.
+### Answering a question
 
-| Tool | What it returns | Personal? |
+```mermaid
+flowchart TB
+    Q["POST /api/lectures/ask"] --> AC{"Answer cached for<br/>this index version?"}
+    AC -- yes --> OUT
+    AC -- no --> M{"LLM with tools<br/>and agent enabled?"}
+    M -- yes --> AG["Agent loop (below)"]
+    M -- no --> S1["Search"]
+    S1 --> L{"LLM configured?"}
+    L -- yes --> G["One LLM call:<br/>answer with [S#] citations"]
+    L -- "no, or it fails" --> X["Quote the 3 sentences<br/>closest to the question"]
+    AG --> OUT
+    G & X --> OUT["Answer: mode, sources with timestamp,<br/>deep link and rank in each search,<br/>toolCalls, cached, fallback, truncated"]
+
+    subgraph Search["Search (hybrid, the default)"]
+        direction LR
+        QE["Question embedding<br/>(Redis cache)"] --> V["Vector top 20+<br/>pgvector HNSW, cosine"]
+        FT["Full-text top 20+<br/>OR-ed lexemes, ts_rank / length"]
+        V & FT --> F["Reciprocal Rank Fusion<br/>Σ 1/(60 + rank)"] --> K["top k (default 4)"]
+    end
+```
+
+- **Why both searches.** Vectors find paraphrases ("a function that calls itself" for recursion); full text finds exact identifiers ("LRU", "heapify") a small embedding model can blur. RRF merges them by rank, so their unrelated score scales never meet, and a passage both searches found beats one that topped only one list. `RAG_RETRIEVAL` can switch to `vector` or `text`.
+- **Full text** turns the question into lexemes and ORs them (`plainto_tsquery` would require every word in one chunk), then ranks with `ts_rank` normalised by length, so long chunks do not win for being long.
+- **Deep links** add `t=<seconds>s` for YouTube and `#t=<seconds>` otherwise, and pass `WebUrls.isSafe` first.
+
+### The assistant (`agent` package)
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant A as LectureAgent
+    participant M as LLM (ObservedLlmClient)
+    participant T as Tool
+
+    U->>A: question
+    loop up to 5 turns, 8 tool calls, 30 s
+        A->>M: system prompt, conversation, tool definitions
+        alt stop = max_tokens
+            M-->>A: cut-off reply: tool calls not run
+        else tool calls
+            M-->>A: tool_use: search_lectures {query}
+            A->>T: run as the asking user, arguments validated
+            T-->>A: result (≤ 6000 chars) or error the model can fix
+            A->>M: tool results
+        else answer
+            M-->>A: text with [S#] citations
+        end
+    end
+    A-->>U: answer, sources, toolCalls
+```
+
+| Tool | Returns | Personal? |
 |---|---|---|
-| `search_lectures` | Hybrid search; passages numbered across all searches in the question ([S1], [S2], ...) | no |
+| `search_lectures` | Hybrid search; passages numbered across every search in the question ([S1], [S2], ...) | no |
 | `list_lectures` | READY lectures with ids and topics | no |
-| `find_problems` | Catalog problems by topic, difficulty or title, each with whether the asker solved it | yes |
-| `get_my_progress` | The asker's progress report (the same one `/api/me/insights` shows) | yes |
+| `find_problems` | Catalog problems by topic, difficulty or title words, each with whether the asker solved it | yes |
+| `get_my_progress` | The asker's progress report, the same one `/api/me/insights` shows | yes |
 
-- **The loop.** Up to 5 model turns, 8 tool calls and a 30 s time budget per question. The budget is checked before each further model call, so the worst case is the budget plus one call's timeout. On the last turn the request sets `tool_choice: none`, so the model has to answer.
-- **Cut-off replies.** A reply that stopped at the output limit (`max_tokens`) is never acted on: tool calls in it may be cut off mid-argument, so none is run. Its text is returned with `truncated: true` and not cached; if it has no text, the answer is quoted instead (`fallback: "truncated"`). The one-shot path marks cut-off answers the same way. Calls the model asks for in one turn run in order, and their results go back together.
-- **Untrusted arguments.** The model writes the arguments, so each tool checks them (types, ranges, unknown fields refused). A bad call, an unknown tool or a failure goes back to the model as an error result it can correct; internals are never sent back. Results are capped at 6000 characters.
-- **Prompt injection.** Every tool is read-only and runs as the asking user, so text planted in a transcript can at most change an answer's wording, not take an action or reach another user's data. The system prompt also says tool results are data.
-- **Failure.** If the model fails (error, timeout, open circuit breaker) or the time budget runs out, the answer is quoted from the passages found so far, or from a fresh search, and marked `fallback: "llm_error"` or `"time_budget"`.
-- **Provider mapping.** `Chat` holds provider-neutral messages, tools, calls and results. `AnthropicClient` maps them to `tool_use` / `tool_result` blocks; `OpenAiChatClient` maps them to `tool_calls` and `role: tool` messages.
+- **Limits.** 5 model turns, 8 tool calls and a 30 s budget per question. The budget is checked before each further model call, so the worst case is the budget plus one call's timeout (30 s). On the last allowed turn the request sets `tool_choice: none`, so the model must answer from what it found.
+- **Untrusted arguments.** Each tool checks types, ranges and unknown fields. A bad call, an unknown tool, a lecture outside the question's scope or a failure goes back to the model as an error result; internals are never sent.
+- **Cut-off replies.** A reply that stopped at the output limit is never acted on: its tool calls may be cut off mid-argument, so none is run. Its text is returned with `truncated: true` and not cached; with no text, the answer is quoted instead (`fallback: "truncated"`). The one-shot path marks cut-off answers the same way.
+- **Failure.** If the model fails (error, timeout, open circuit) or the budget runs out, the answer is quoted from the passages found so far, or from a fresh search, with `fallback` set to `llm_error` or `time_budget`. An LLM problem never fails the request.
+- **Prompt injection.** Tools are read-only and scoped to the asker, so text planted in a transcript can change wording, not take actions or reach other users' data. The system prompt also says tool results are data.
+- **Providers.** `Chat` holds provider-neutral messages, tools, calls, results, stop reasons and token usage. `AnthropicClient` maps them to `tool_use` / `tool_result` blocks and marks the system prompt cacheable; `OpenAiChatClient` maps them to `tool_calls` and `role: tool` messages. `LLM_TOOLS=false` turns tools off for an OpenAI-compatible server that lacks them, and then the one-shot path is used.
 
 ### Caches
 
 | Cache | Key | Lifetime | Invalidated by |
 |---|---|---|---|
-| Chunk vectors (Postgres) | model + SHA-256 of the chunk text | as long as the chunk | the chunk being replaced |
-| Question embedding (Redis) | model + normalised question | 1 day | model change (new key) |
-| Answer (Redis) | index version + question + lecture filter + k + retrieval mode + models + prompt version + tool set | 1 hour | any re-index or lecture deletion: `rag_index_version` in PostgreSQL is raised in the same transaction, so a Redis outage cannot skip it |
-| Prompt (Anthropic) | system prompt + tools | provider's 5-minute window | prompt change |
+| Chunk vectors (PostgreSQL) | model + SHA-256 of the chunk text | as long as the chunk | the chunk being replaced |
+| Question embedding (Redis) | model + normalised question | 1 day | a model change (new key) |
+| Answer (Redis) | index version + question + lecture filter + k + retrieval mode + models + prompt version + tool set | 1 hour | any re-index or lecture deletion: `rag_index_version` is raised in the same transaction, so a Redis outage cannot skip it |
+| Prompt (Anthropic) | system prompt + tools | the provider's window | a prompt change; only above the provider's minimum prompt size |
 
-Answers built with a personal tool, fallback answers and cut-off answers are never stored. Keys hold hashes, never question text. If Redis is down, every cache is skipped and the work is done.
-
-### Observability
-
-| Signal | What it shows |
-|---|---|
-| `dsaledger.llm.chat{provider, tools, stop_reason, error}` | Timer and trace span per model call (parent of the HTTP client span). A `max_tokens` stop means a cut-off answer |
-| `dsaledger.llm.tokens{provider, type}` | Input, output and cache-read tokens |
-| `resilience4j_circuitbreaker_*{name="llm"}` | Breaker state; opens at 50% failures over 20 calls, for 60 s |
-| `dsaledger.agent.tool{tool, outcome}` | Timer and span per tool call; outcome is ok, invalid, unknown, error or limit |
-| `dsaledger.agent.steps`, `.tool_calls`, `.limit_reached` | Turns and tool calls per question, and how often the limit cut a loop short |
-| `dsaledger.rag.retrieve{mode}`, `.retrievals{mode, outcome}` | Retrieval span and timer; share of questions with no passage |
-| `dsaledger.rag.top_similarity{mode}`, `.agreement` | Best cosine similarity per question; share of hits both searches found |
-| `dsaledger.rag.cache{cache, result}` | Hits, misses and Redis errors per cache |
-| `dsaledger.rag.ask{mode, cached}` | End-to-end answer time by mode (agent, generated, extractive, empty) |
-| `dsaledger.rag.llm_fallbacks{reason}` | Answers quoted instead of generated: llm_error, time_budget or truncated |
-| `dsaledger.rag.truncated_answers`, `dsaledger.agent.budget_exhausted` | Replies cut off at the output limit; questions that ran out of time |
-| `dsaledger.rag.index.stage{stage}`, `.chunks_reused`, `.chunks_per_lecture` | Indexing time per stage (parse, chunk, embed, store) and how much re-embedding was saved |
-
-Prompts, questions and answers are never put in metrics, spans or logs.
+Answers built with a personal tool, fallback answers and cut-off answers are never stored. Keys hold hashes, never question text. If Redis is down, the Redis caches are skipped and the work is done.
 
 ---
 
-## 8. Deployment
+## 8. Observability
+
+- **Traces:** every request is a span (OTLP export when `MANAGEMENT_OTLP_TRACING_ENDPOINT` is set; 10% sampled by default). LLM calls, tool calls and retrievals are child spans, and each LLM call is the parent of its HTTP client span.
+- **Logs:** every line carries the request ID; errors return the same ID in their problem JSON.
+- **Metrics** at `/actuator/prometheus`, besides the HTTP, JVM, database pool and circuit-breaker metrics:
+
+| Area | Metrics |
+|---|---|
+| Jobs | `dsaledger.jobs.run{type, outcome}` |
+| LeetCode | `dsaledger.sync.runs{outcome}`, `dsaledger.sync.new_solves`, `resilience4j_*{name="leetcode"}` |
+| Auth | `dsaledger.auth.login_failures`, `.lockouts`, `.refresh_reuse`, `.password_changes`, `.password_rehash`, Redis fallbacks; `dsaledger.password.breach_check{outcome}`; `dsaledger.audit.events{type}` |
+| Rate limits, idempotency | `dsaledger.ratelimit.decisions{rule, outcome}`, `.redis_fallbacks`; `dsaledger.idempotency{outcome}` |
+| Leaderboard | `dsaledger.leaderboard.redis_fallbacks{op}`, `.rebuilds`, `.index_errors{op}` |
+| LLM | `dsaledger.llm.chat{provider, tools, stop_reason, error}` timer; `dsaledger.llm.tokens{provider, type}` (input, output, cache_read); `resilience4j_*{name="llm"}` (opens at 50% failures over 20 calls, for 60 s) |
+| Assistant | `dsaledger.agent.tool{tool, outcome}` (ok, invalid, unknown, error, limit); `dsaledger.agent.steps`, `.tool_calls`, `.limit_reached`, `.budget_exhausted` |
+| Retrieval | `dsaledger.rag.retrieve{mode}`; `dsaledger.rag.retrievals{mode, outcome}`; `dsaledger.rag.top_similarity{mode}`; `dsaledger.rag.agreement` (share of hits both searches found) |
+| Answers | `dsaledger.rag.ask{mode, cached}`; `dsaledger.rag.llm_fallbacks{reason}`; `dsaledger.rag.truncated_answers`; `dsaledger.rag.cache{cache, result}` |
+| Indexing | `dsaledger.rag.index.stage{stage}` (parse, chunk, embed, store); `dsaledger.rag.chunks_ingested`, `.chunks_reused`, `.chunks_per_lecture` |
+
+Prompts, questions and answers are never put in metrics, spans or logs. There are no alert rules yet (see the README's Limitations).
+
+---
+
+## 9. Data model and migrations
+
+Flyway owns the schema; JPA validates against it.
+
+| Migration | Adds |
+|---|---|
+| V1 | Users, problems and topics, solves, cohorts, lectures and chunks (`vector(384)`, HNSW index) |
+| V2 | The 50-problem seed catalog |
+| V3 | Hybrid search: generated `tsvector` column with a GIN index; lecture status and embedding model; stored transcripts |
+| V4 | `user_score`, the table the leaderboard is rebuilt from |
+| V5 | The job queue, with a partial unique index on pending `dedupe_key`s |
+| V6 | Refresh tokens (hashes only) and idempotency keys |
+| V7 | `{id}` prefixes on password hashes |
+| V8 | Token version |
+| V9 | Account recovery tokens, email verification, session details, the append-only audit log |
+| V10 | Absolute session lifetime |
+| V11 | Roles, with a check constraint |
+| V12 | `http(s)`-only problem and lecture links (`NOT VALID`, so only new and changed rows are checked) |
+| V13 | SHA-256 of each chunk's text, for vector reuse |
+| V14 | `rag_index_version`, the answer-cache version raised with every index change |
+
+---
+
+## 10. Deployment
 
 ```mermaid
 flowchart TB
@@ -663,4 +699,6 @@ flowchart TB
     P1 & P2 -.-> OT["OTel collector"]
 ```
 
-Shutdown order on a rollout: the pod is removed from the Service, `preStop` waits 5 s for that to propagate, Spring stops accepting requests and drains in-flight ones (up to 30 s), and the job worker waits up to 20 s for running jobs. Anything still running is picked up by another replica when its lease expires.
+- The image is built in three stages (build, model download with SHA-256 check, JRE runtime) and runs as user 10001.
+- **Shutdown on a rollout:** the pod leaves the Service; `preStop` waits 5 s for that to spread; Spring stops accepting requests and drains in-flight ones (up to 30 s); the job worker waits up to 20 s for running jobs; the grace period is 45 s. A job still running is taken over by another replica when its lease expires.
+- PostgreSQL with pgvector and Redis are expected as managed services. The manifests have been rendered with `kubectl kustomize` but not applied to a cluster.
