@@ -26,7 +26,17 @@ public class HybridRetriever {
 
     public enum Mode { VECTOR, TEXT, HYBRID }
 
-    public record Hit(StoredChunk chunk, double score, Double similarity) {
+    /**
+     * @param score      the fused (or single-list) score the hit was ranked by
+     * @param similarity cosine similarity to the question, when the vector side found it
+     * @param vectorRank 1-based rank in the vector list, or null when it was not in that list
+     * @param textRank   1-based rank in the full-text list, or null
+     */
+    public record Hit(StoredChunk chunk, double score, Double similarity, Integer vectorRank, Integer textRank) {
+        /** Both searches found it: the hits hybrid retrieval is most sure of. */
+        public boolean inBoth() {
+            return vectorRank != null && textRank != null;
+        }
     }
 
     static final int POOL_FACTOR = 5;
@@ -53,6 +63,8 @@ public class HybridRetriever {
 
         Map<Long, Double> similarity = new HashMap<>();
         vector.forEach(r -> similarity.put(r.chunkId(), r.score()));
+        Map<Long, Integer> vectorRank = ranks(vector);
+        Map<Long, Integer> textRank = ranks(text);
 
         List<RankFusion.Fused> ranked = switch (mode) {
             case VECTOR -> vector.stream().map(r -> new RankFusion.Fused(r.chunkId(), r.score())).toList();
@@ -65,7 +77,8 @@ public class HybridRetriever {
         for (RankFusion.Fused f : top) {
             StoredChunk c = chunks.get(f.id());
             if (c != null) { // deleted between ranking and fetch
-                hits.add(new Hit(c, f.score(), similarity.get(f.id())));
+                hits.add(new Hit(c, f.score(), similarity.get(f.id()), vectorRank.get(f.id()),
+                    textRank.get(f.id())));
             }
         }
         return hits;
@@ -73,6 +86,14 @@ public class HybridRetriever {
 
     public EmbeddingClient embeddings() {
         return embeddings;
+    }
+
+    private static Map<Long, Integer> ranks(List<Ranked> ranking) {
+        Map<Long, Integer> out = new HashMap<>();
+        for (int i = 0; i < ranking.size(); i++) {
+            out.putIfAbsent(ranking.get(i).chunkId(), i + 1);
+        }
+        return out;
     }
 
     private static List<Long> ids(List<Ranked> ranking) {

@@ -3,6 +3,8 @@ package com.abhi.dsaledger.ai;
 import java.time.Duration;
 
 import com.abhi.dsaledger.config.DsaLedgerProperties;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
@@ -39,7 +41,8 @@ public class AiConfig {
     }
 
     @Bean
-    LlmClient llmClient(DsaLedgerProperties props, RestClient.Builder builder) {
+    LlmClient llmClient(DsaLedgerProperties props, RestClient.Builder builder, ObservationRegistry observations,
+                        MeterRegistry meters) {
         DsaLedgerProperties.Llm l = props.llm();
         LlmClient client = switch (l.provider()) {
             case "none" -> LlmClient.NONE;
@@ -51,7 +54,7 @@ public class AiConfig {
                     .requestFactory(timeouts(l.timeout()))
                     .defaultHeader("Authorization", "Bearer " + l.apiKey())
                     .build();
-                yield new OpenAiChatClient(http, l.model(), l.maxTokens());
+                yield new OpenAiChatClient(http, l.model(), l.maxTokens(), l.tools());
             }
             case "anthropic" -> {
                 require(l.apiKey(), "LLM_API_KEY");
@@ -62,12 +65,12 @@ public class AiConfig {
                     .defaultHeader("x-api-key", l.apiKey())
                     .defaultHeader("anthropic-version", "2023-06-01")
                     .build();
-                yield new AnthropicClient(http, l.model(), l.maxTokens());
+                yield new AnthropicClient(http, l.model(), l.maxTokens(), l.promptCache());
             }
             default -> throw new IllegalStateException("unknown dsaledger.llm.provider: " + l.provider());
         };
-        log.info("LLM provider: {}", client.name());
-        return client;
+        log.info("LLM provider: {} (tools: {})", client.name(), client.enabled() && client.supportsTools());
+        return client.enabled() ? new ObservedLlmClient(client, observations, meters) : client;
     }
 
     private static void require(String value, String env) {

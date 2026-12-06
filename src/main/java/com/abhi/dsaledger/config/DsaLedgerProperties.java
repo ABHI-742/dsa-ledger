@@ -9,7 +9,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 @ConfigurationProperties("dsaledger")
 public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag rag, Embedding embedding, Llm llm,
                                   Jobs jobs, RateLimit rateLimit, Password password,
-                                  LoginProtection loginProtection, Account account, Mail mail, Audit audit) {
+                                  LoginProtection loginProtection, Account account, Mail mail, Audit audit,
+                                  @DefaultValue Agent agent, @DefaultValue RagCache ragCache) {
 
     /**
      * Access tokens: signed with an asymmetric key from {@code signingKeys} (a JWK Set as JSON) or
@@ -94,6 +95,29 @@ public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag r
         }
     }
 
-    public record Llm(String provider, String baseUrl, String apiKey, String model, int maxTokens, Duration timeout) {
+    /**
+     * {@code tools}: send tools to this provider (some OpenAI-compatible servers do not implement them).
+     * {@code promptCache}: mark the system prompt cacheable (Anthropic only).
+     */
+    public record Llm(String provider, String baseUrl, String apiKey, String model, int maxTokens, Duration timeout,
+                      @DefaultValue("true") boolean tools, @DefaultValue("true") boolean promptCache) {
+    }
+
+    /**
+     * The lecture assistant's tool-calling loop. It runs only when the LLM supports tools and {@code enabled} is
+     * true. {@code maxSteps} bounds model turns per question, {@code maxToolCalls} the tools run in total;
+     * {@code maxResultChars} caps what one tool result sends back to the model.
+     */
+    public record Agent(@DefaultValue("true") boolean enabled, @DefaultValue("5") int maxSteps,
+                        @DefaultValue("8") int maxToolCalls, @DefaultValue("6000") int maxResultChars) {
+    }
+
+    /**
+     * Redis caches for questions. {@code queryEmbeddingTtl}: a question's embedding, per model.
+     * {@code answerTtl}: a whole answer, keyed by the index version so any lecture change invalidates it. Zero
+     * turns a cache off. Answers that used the asker's own data are never cached.
+     */
+    public record RagCache(@DefaultValue("true") boolean enabled, @DefaultValue("P1D") Duration queryEmbeddingTtl,
+                           @DefaultValue("PT1H") Duration answerTtl) {
     }
 }

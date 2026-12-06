@@ -36,12 +36,58 @@ public class ChunkStore {
         List<Object[]> rows = new ArrayList<>(chunks.size());
         for (int i = 0; i < chunks.size(); i++) {
             Chunk c = chunks.get(i);
-            rows.add(new Object[] {lectureId, c.index(), c.startSeconds(), c.text(), literal(vectors.get(i))});
+            rows.add(new Object[] {lectureId, c.index(), c.startSeconds(), c.text(), literal(vectors.get(i)),
+                sha256(c.text())});
         }
         jdbc.batchUpdate("""
-            INSERT INTO lecture_chunk (lecture_id, chunk_index, start_seconds, content, embedding)
-            VALUES (?, ?, ?, ?, ?::vector)
+            INSERT INTO lecture_chunk (lecture_id, chunk_index, start_seconds, content, embedding, content_sha256)
+            VALUES (?, ?, ?, ?, ?::vector, ?)
             """, rows);
+    }
+
+    /**
+     * Vectors already stored for chunks with these exact texts, from lectures embedded with {@code model}, keyed by
+     * the text's SHA-256. Lets re-indexing embed only the chunks whose text is new.
+     */
+    public Map<String, float[]> embeddedByHash(Collection<String> hashes, String model) {
+        Map<String, float[]> out = new HashMap<>();
+        List<String> all = List.copyOf(new java.util.LinkedHashSet<>(hashes));
+        for (int from = 0; from < all.size(); from += 1000) {
+            List<String> batch = all.subList(from, Math.min(all.size(), from + 1000));
+            List<Object> args = new ArrayList<>(List.of(model));
+            args.addAll(batch);
+            jdbc.query("""
+                SELECT DISTINCT ON (c.content_sha256) c.content_sha256, c.embedding::text
+                FROM lecture_chunk c JOIN lecture l ON l.id = c.lecture_id
+                WHERE l.embedding_model = ? AND c.content_sha256 IN (%s)
+                """.formatted(String.join(",", Collections.nCopies(batch.size(), "?"))),
+                rs -> {
+                    out.put(rs.getString(1), parse(rs.getString(2)));
+                }, args.toArray());
+        }
+        return out;
+    }
+
+    static String sha256(String text) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    static float[] parse(String literal) {
+        String body = literal.substring(1, literal.length() - 1);
+        if (body.isEmpty()) {
+            return new float[0];
+        }
+        String[] parts = body.split(",");
+        float[] v = new float[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            v[i] = Float.parseFloat(parts[i]);
+        }
+        return v;
     }
 
     public void saveTranscript(long lectureId, String transcript) {

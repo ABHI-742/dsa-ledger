@@ -109,6 +109,7 @@ Endpoints check permissions, never role names. Which role has which permission i
 | Passwords known from other breaches | Checked against Have I Been Pwned with k-anonymity (5 hex characters of the SHA-1 leave the server); fails open | `BreachedPasswords` |
 | Weak or leaked bootstrap admin password | Startup fails if it breaks the policy; the admin's first token can only change the password | `AdminBootstrap`, `PasswordChangeRequiredFilter` |
 | Unnoticed account attacks, disputes | Append-only audit table of logins, failures, lockouts, password, email and session changes, token reuse, with IP, user agent and request ID | `SecurityAudit` |
+| Instructions planted in a transcript (prompt injection) | Assistant tools are read-only and run as the asking user; tool arguments validated; the system prompt marks tool results as data; loop capped at 5 turns and 8 calls | `LectureAgent`, `ToolArgs` |
 | Stolen session after a password leak | Changing the password needs the current one, revokes every refresh token and raises the token version, so all access tokens stop working at once | `PasswordChangeService`, `TokenVersionValidator` |
 | Stolen access token | Expires in 15 minutes; never stored server-side | `TokenService` |
 | Stolen refresh token | Single use; replaying a used one revokes the whole login family | `RefreshTokenService` |
@@ -566,22 +567,77 @@ Ties share a rank (1, 2, 2, 4); among equal points, whoever reached the score fi
 flowchart LR
     subgraph Ingest["Ingest (admin, 202 + job)"]
         T["VTT / SRT / text"] --> P["Parse timed cues"] --> C["Chunk ~600 chars, 120 overlap"]
-        C --> E["Embed with MiniLM<br/>(ONNX, in-process)"]
-        E --> W["One transaction:<br/>swap chunks, mark READY"]
+        C --> R{"Same text already embedded<br/>by this model? (SHA-256)"}
+        R -- yes --> RV["Reuse vector"]
+        R -- no --> E["Embed with MiniLM<br/>(ONNX, in-process)"]
+        RV & E --> W["One transaction:<br/>swap chunks, mark READY"]
+        W --> IV["Bump index version<br/>(drops cached answers)"]
     end
     subgraph Ask["Ask (user)"]
-        Q["Question"] --> QE["Embed question"]
+        Q["Question"] --> AC{"Answer cached for<br/>this index version?"}
+        AC -- yes --> O
+        AC -- no --> M{"LLM with tools?"}
+        M -- yes --> AG["Agent loop: model calls tools,<br/>app runs them as the user"]
+        M -- no --> S["Search"]
+        AG --> S
+        S --> QE["Question embedding<br/>(Redis cache)"]
         QE --> V["Vector top-k<br/>pgvector HNSW, cosine"]
-        Q --> FT["Full-text top-k<br/>GIN on tsvector"]
+        S --> FT["Full-text top-k<br/>GIN on tsvector"]
         V & FT --> F["Reciprocal Rank Fusion, k = 60"]
         F --> AN{"LLM configured?"}
-        AN -- no --> X["Quote best sentences"]
+        AN -- no / fails --> X["Quote best sentences"]
         AN -- yes --> G["LLM answer with [S#] citations"]
-        X & G --> O["Sources with timestamp and deep link"]
+        X & G --> O["Sources with timestamp, deep link,<br/>rank in each search"]
     end
     W --> V
     W --> FT
 ```
+
+### Assistant with tools (`agent` package)
+
+With a provider that supports tool calling, `POST /api/lectures/ask` runs `LectureAgent` instead of the one-shot answer.
+
+| Tool | What it returns | Personal? |
+|---|---|---|
+| `search_lectures` | Hybrid search; passages numbered across all searches in the question ([S1], [S2], ...) | no |
+| `list_lectures` | READY lectures with ids and topics | no |
+| `find_problems` | Catalog problems by topic, difficulty or title, each with whether the asker solved it | yes |
+| `get_my_progress` | The asker's progress report (the same one `/api/me/insights` shows) | yes |
+
+- **The loop.** Up to 5 model turns and 8 tool calls. On the last turn the request sets `tool_choice: none`, so the model has to answer. Calls the model asks for in one turn run in order, and their results go back together.
+- **Untrusted arguments.** The model writes the arguments, so each tool checks them (types, ranges, unknown fields refused). A bad call, an unknown tool or a failure goes back to the model as an error result it can correct; internals are never sent back. Results are capped at 6000 characters.
+- **Prompt injection.** Every tool is read-only and runs as the asking user, so text planted in a transcript can at most change an answer's wording, not take an action or reach another user's data. The system prompt also says tool results are data.
+- **Failure.** If the model fails (error, timeout, open circuit breaker), the answer is quoted from the passages found so far, or from a fresh search, and marked `fallback: "llm_error"`.
+- **Provider mapping.** `Chat` holds provider-neutral messages, tools, calls and results. `AnthropicClient` maps them to `tool_use` / `tool_result` blocks; `OpenAiChatClient` maps them to `tool_calls` and `role: tool` messages.
+
+### Caches
+
+| Cache | Key | Lifetime | Invalidated by |
+|---|---|---|---|
+| Chunk vectors (Postgres) | model + SHA-256 of the chunk text | as long as the chunk | the chunk being replaced |
+| Question embedding (Redis) | model + normalised question | 1 day | model change (new key) |
+| Answer (Redis) | index version + question + lecture filter + k + retrieval mode + models + prompt version + tool set | 1 hour | any re-index or lecture deletion (index version bump) |
+| Prompt (Anthropic) | system prompt + tools | provider's 5-minute window | prompt change |
+
+Answers built with a personal tool, and fallback answers, are never stored. Keys hold hashes, never question text. If Redis is down, every cache is skipped and the work is done.
+
+### Observability
+
+| Signal | What it shows |
+|---|---|
+| `dsaledger.llm.chat{provider, tools, stop_reason, error}` | Timer and trace span per model call (parent of the HTTP client span). A `max_tokens` stop means a cut-off answer |
+| `dsaledger.llm.tokens{provider, type}` | Input, output and cache-read tokens |
+| `resilience4j_circuitbreaker_*{name="llm"}` | Breaker state; opens at 50% failures over 20 calls, for 60 s |
+| `dsaledger.agent.tool{tool, outcome}` | Timer and span per tool call; outcome is ok, invalid, unknown, error or limit |
+| `dsaledger.agent.steps`, `.tool_calls`, `.limit_reached` | Turns and tool calls per question, and how often the limit cut a loop short |
+| `dsaledger.rag.retrieve{mode}`, `.retrievals{mode, outcome}` | Retrieval span and timer; share of questions with no passage |
+| `dsaledger.rag.top_similarity{mode}`, `.agreement` | Best cosine similarity per question; share of hits both searches found |
+| `dsaledger.rag.cache{cache, result}` | Hits, misses and Redis errors per cache |
+| `dsaledger.rag.ask{mode, cached}` | End-to-end answer time by mode (agent, generated, extractive, empty) |
+| `dsaledger.rag.llm_fallbacks` | Answers quoted because the model failed |
+| `dsaledger.rag.index.stage{stage}`, `.chunks_reused`, `.chunks_per_lecture` | Indexing time per stage (parse, chunk, embed, store) and how much re-embedding was saved |
+
+Prompts, questions and answers are never put in metrics, spans or logs.
 
 ---
 

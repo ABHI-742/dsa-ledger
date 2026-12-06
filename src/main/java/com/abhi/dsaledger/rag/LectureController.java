@@ -3,14 +3,15 @@ package com.abhi.dsaledger.rag;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import com.abhi.dsaledger.agent.LectureAgent;
 import com.abhi.dsaledger.audit.SecurityAudit;
+import com.abhi.dsaledger.auth.CurrentUser;
 import com.abhi.dsaledger.audit.SecurityEventType;
 import java.util.Map;
 import java.time.Instant;
 import java.util.List;
 import java.util.stream.Collectors;
 
-import com.abhi.dsaledger.web.ApiException;
 import com.abhi.dsaledger.web.WebUrl;
 import com.abhi.dsaledger.web.WebUrls;
 import jakarta.validation.Valid;
@@ -54,13 +55,15 @@ public class LectureController {
     private final LectureRepository lectures;
     private final ChunkStore chunks;
     private final SecurityAudit audit;
+    private final LectureAgent agent;
 
     public LectureController(LectureService service, LectureRepository lectures, ChunkStore chunks,
-                             SecurityAudit audit) {
+                             SecurityAudit audit, LectureAgent agent) {
         this.service = service;
         this.lectures = lectures;
         this.chunks = chunks;
         this.audit = audit;
+        this.agent = agent;
     }
 
     /**
@@ -91,10 +94,7 @@ public class LectureController {
     @PreAuthorize("hasAuthority('lectures:write')")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable long id) {
-        if (!lectures.existsById(id)) {
-            throw ApiException.notFound("lecture");
-        }
-        lectures.deleteById(id);
+        service.delete(id);
         audit.recordStaffAction(SecurityEventType.LECTURE_DELETED, jwt, Map.of("lecture", id));
     }
 
@@ -108,8 +108,14 @@ public class LectureController {
             .toList();
     }
 
+    /**
+     * Answers a question about the lectures. With an LLM that supports tools the assistant looks things up itself
+     * (see {@link LectureAgent}); otherwise one retrieval and at most one LLM call.
+     */
     @PostMapping("/api/lectures/ask")
-    public LectureService.Answer ask(@Valid @RequestBody AskRequest req) {
-        return service.ask(req.question().trim(), req.lectureId(), req.topK());
+    public LectureService.Answer ask(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody AskRequest req) {
+        String question = req.question().trim();
+        return agent.enabled() ? agent.ask(question, req.lectureId(), req.topK(), CurrentUser.id(jwt))
+            : service.ask(question, req.lectureId(), req.topK());
     }
 }

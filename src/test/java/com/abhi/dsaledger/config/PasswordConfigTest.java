@@ -54,7 +54,7 @@ class PasswordConfigTest {
     @Test
     void aLowBcryptCostIsRefusedOutsideTests() {
         DsaLedgerProperties props = new DsaLedgerProperties(null, null, null, null, null, null, null, null,
-            new DsaLedgerProperties.Password("bcrypt", 8, 10, null, "off", null, null), null, null, null, null);
+            new DsaLedgerProperties.Password("bcrypt", 8, 10, null, "off", null, null), null, null, null, null, null, null);
         assertThatThrownBy(() -> new PasswordConfig().passwordEncoder(props, new MockEnvironment()))
             .hasMessageContaining("bcrypt-strength must be at least 10");
         assertThat(new PasswordConfig().passwordEncoder(props,

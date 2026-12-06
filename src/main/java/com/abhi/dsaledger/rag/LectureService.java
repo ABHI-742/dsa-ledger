@@ -4,8 +4,9 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -18,8 +19,11 @@ import com.abhi.dsaledger.rag.HybridRetriever.Hit;
 import com.abhi.dsaledger.rag.TranscriptChunker.Chunk;
 import com.abhi.dsaledger.web.ApiException;
 import com.abhi.dsaledger.web.WebUrls;
+import com.fasterxml.jackson.databind.JsonNode;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -34,17 +38,42 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 public class LectureService {
 
+    /**
+     * One retrieved passage. {@code vectorRank} and {@code textRank} are its places in the two searches (null
+     * where a search did not find it), so a client can see why it ranked where it did.
+     */
     public record Source(int n, long lectureId, String title, int startSeconds, String timestamp, String link,
-                         double score, Double similarity, String excerpt) {
+                         double score, Double similarity, Integer vectorRank, Integer textRank, String excerpt) {
     }
 
-    public record Answer(String answer, String mode, String retrieval, String provider, List<Source> sources) {
+    /** One tool the assistant ran: what it asked for, whether it worked, and how long it took. */
+    public record ToolStep(String tool, JsonNode input, String outcome, long millis) {
     }
 
-    public record Processed(long lectureId, int cues, int chunks, String embedding) {
+    /**
+     * @param mode      generated (one LLM call), agent (LLM with tools), extractive (no LLM) or empty
+     * @param toolCalls the tools the assistant ran, in order (agent mode only)
+     * @param cached    served from the answer cache
+     * @param fallback  why the LLM was not used although one is configured (llm_error), or null
+     */
+    public record Answer(String answer, String mode, String retrieval, String provider, List<Source> sources,
+                         List<ToolStep> toolCalls, boolean cached, String fallback) {
+        Answer(String answer, String mode, String retrieval, String provider, List<Source> sources) {
+            this(answer, mode, retrieval, provider, sources, List.of(), false, null);
+        }
+
+        Answer asCached() {
+            return new Answer(answer, mode, retrieval, provider, sources, toolCalls, true, fallback);
+        }
+    }
+
+    /** @param reused chunks whose text was already embedded with this model, so their vectors were reused */
+    public record Processed(long lectureId, int cues, int chunks, int reused, String embedding) {
     }
 
     static final int COLUMN_DIMENSIONS = 384;
+    /** Part of every answer-cache key: bump it when SYSTEM_PROMPT or the prompt layout changes. */
+    static final String PROMPT_VERSION = "1";
     private static final String SYSTEM_PROMPT = """
         You answer questions about data-structures-and-algorithms lectures.
         Use only the numbered transcript excerpts you are given. Cite them inline as [S1], [S2].
@@ -64,9 +93,12 @@ public class LectureService {
     private final TransactionTemplate tx;
     private final JobQueue jobs;
     private final int maxAttempts;
+    private final RagCache cache;
+    private final ObservationRegistry observations;
 
     public LectureService(LectureRepository lectures, ChunkStore chunks, EmbeddingClient embeddings, LlmClient llm,
-                          DsaLedgerProperties props, MeterRegistry meters, TransactionTemplate tx, JobQueue jobs) {
+                          DsaLedgerProperties props, MeterRegistry meters, TransactionTemplate tx, JobQueue jobs,
+                          RagCache cache, ObservationRegistry observations) {
         if (embeddings.dimensions() != COLUMN_DIMENSIONS) {
             throw new IllegalStateException("embedding dimensions must be " + COLUMN_DIMENSIONS
                 + " to match lecture_chunk.embedding, got " + embeddings.dimensions());
@@ -83,6 +115,8 @@ public class LectureService {
         this.tx = tx;
         this.jobs = jobs;
         this.maxAttempts = props.jobs().maxAttempts();
+        this.cache = cache;
+        this.observations = observations;
     }
 
     public record Submitted(long lectureId, long jobId, String status) {
@@ -143,19 +177,65 @@ public class LectureService {
         String transcript = chunks.loadTranscript(lectureId).orElseThrow(() -> lectures.existsById(lectureId)
             ? ApiException.badRequest("lecture " + lectureId + " has no stored transcript; add it again to re-index")
             : ApiException.notFound("lecture"));
-        List<TranscriptParser.Cue> cues = TranscriptParser.parse(transcript);
-        List<Chunk> parts = chunker.chunk(cues);
-        List<float[]> vectors = embeddings.embed(parts.stream().map(Chunk::text).toList());
-        tx.executeWithoutResult(s -> {
-            Lecture l = lectures.findById(lectureId).orElseThrow(() -> ApiException.notFound("lecture"));
-            chunks.deleteForLecture(lectureId);
-            chunks.insertAll(lectureId, parts, vectors);
-            l.markReady(embeddings.name());
+        List<TranscriptParser.Cue> cues = stage("parse", () -> TranscriptParser.parse(transcript));
+        List<Chunk> parts = stage("chunk", () -> chunker.chunk(cues));
+        float[][] vectors = new float[parts.size()][];
+        int reused = stage("embed", () -> embedReusing(parts, vectors));
+        stage("store", () -> {
+            tx.executeWithoutResult(s -> {
+                Lecture l = lectures.findById(lectureId).orElseThrow(() -> ApiException.notFound("lecture"));
+                chunks.deleteForLecture(lectureId);
+                chunks.insertAll(lectureId, parts, java.util.Arrays.asList(vectors));
+                l.markReady(embeddings.name());
+            });
+            return null;
         });
+        cache.invalidateAnswers();
         meters.counter("dsaledger.rag.chunks_ingested").increment(parts.size());
-        log.info("Indexed lecture {}: {} cues, {} chunks with {}", lectureId, cues.size(), parts.size(),
-            embeddings.name());
-        return new Processed(lectureId, cues.size(), parts.size(), embeddings.name());
+        meters.counter("dsaledger.rag.chunks_reused").increment(reused);
+        meters.summary("dsaledger.rag.chunks_per_lecture").record(parts.size());
+        log.info("Indexed lecture {}: {} cues, {} chunks ({} reused) with {}", lectureId, cues.size(), parts.size(),
+            reused, embeddings.name());
+        return new Processed(lectureId, cues.size(), parts.size(), reused, embeddings.name());
+    }
+
+    /**
+     * Fills {@code out} with a vector per chunk: reused when a chunk with the same text was already embedded by
+     * this model (in this or any lecture), embedded otherwise. Returns how many were reused.
+     */
+    private int embedReusing(List<Chunk> parts, float[][] out) {
+        List<String> hashes = parts.stream().map(c -> ChunkStore.sha256(c.text())).toList();
+        Map<String, float[]> known = chunks.embeddedByHash(hashes, embeddings.name());
+        List<Integer> missing = new ArrayList<>();
+        for (int i = 0; i < parts.size(); i++) {
+            float[] v = known.get(hashes.get(i));
+            if (v != null && v.length == embeddings.dimensions()) {
+                out[i] = v;
+            } else {
+                missing.add(i);
+            }
+        }
+        if (!missing.isEmpty()) {
+            List<float[]> fresh = embeddings.embed(missing.stream().map(i -> parts.get(i).text()).toList());
+            for (int j = 0; j < missing.size(); j++) {
+                out[missing.get(j)] = fresh.get(j);
+            }
+        }
+        return parts.size() - missing.size();
+    }
+
+    /** Times one indexing stage: dsaledger.rag.index.stage{stage}. */
+    private <T> T stage(String name, java.util.function.Supplier<T> work) {
+        return meters.timer("dsaledger.rag.index.stage", "stage", name).record(work);
+    }
+
+    /** Deletes a lecture with its chunks, and drops cached answers that may have quoted it. */
+    public void delete(long lectureId) {
+        if (!lectures.existsById(lectureId)) {
+            throw ApiException.notFound("lecture");
+        }
+        lectures.deleteById(lectureId);
+        cache.invalidateAnswers();
     }
 
     /** Called when indexing is given up on. A lecture that already has chunks keeps serving them. */
@@ -169,39 +249,116 @@ public class LectureService {
         }));
     }
 
+    /**
+     * One-shot question answering: retrieve, then one LLM call (or the extractive answer without an LLM, or when
+     * the LLM fails). Answers are cached until the index changes; fallback answers are not.
+     */
     public Answer ask(String question, Long lectureId, Integer topK) {
+        int k = checkQuestion(question, lectureId, topK);
+        Timer.Sample sample = Timer.start(meters);
+        Optional<String> key = cache.answerKey("oneshot", PROMPT_VERSION, normalisedQuestion(question),
+            String.valueOf(lectureId), String.valueOf(k), retrievalMode(), embeddings.name(), llm.name());
+        Optional<Answer> hit = key.flatMap(cache::findAnswer);
+        if (hit.isPresent()) {
+            sample.stop(meters.timer("dsaledger.rag.ask", "mode", hit.get().mode(), "cached", "true"));
+            return hit.get();
+        }
+        List<Source> sources = search(question, lectureId, k);
+        Answer answer;
+        if (sources.isEmpty()) {
+            answer = new Answer(NO_MATCH, "empty", retrievalMode(), llm.name(), List.of());
+        } else if (llm.enabled()) {
+            answer = generate(question, sources);
+        } else {
+            answer = new Answer(extractive(question, sources), "extractive", retrievalMode(), llm.name(), sources);
+        }
+        if (answer.fallback() == null) {
+            key.ifPresent(kk -> cache.storeAnswer(kk, answer));
+        }
+        sample.stop(meters.timer("dsaledger.rag.ask", "mode", answer.mode(), "cached", "false"));
+        return answer;
+    }
+
+    static final String NO_MATCH = "No indexed lecture passage matches this question.";
+
+    private Answer generate(String question, List<Source> sources) {
+        try {
+            return new Answer(llm.complete(SYSTEM_PROMPT, prompt(question, sources)), "generated", retrievalMode(),
+                llm.name(), sources);
+        } catch (RuntimeException e) {
+            return fallback(question, sources, e);
+        }
+    }
+
+    /** The extractive answer, marked as a fallback, when a configured LLM fails or its circuit is open. */
+    public Answer fallback(String question, List<Source> sources, RuntimeException cause) {
+        log.warn("LLM call failed, answering extractively: {}", cause.toString());
+        meters.counter("dsaledger.rag.llm_fallbacks").increment();
+        String text = sources.isEmpty() ? NO_MATCH : extractive(question, sources);
+        return new Answer(text, sources.isEmpty() ? "empty" : "extractive", retrievalMode(), llm.name(), sources,
+            List.of(), false, "llm_error");
+    }
+
+    /** Validates a question and returns the k to use. */
+    public int checkQuestion(String question, Long lectureId, Integer topK) {
         if (lectureId != null && !lectures.existsById(lectureId)) {
             throw ApiException.notFound("lecture");
         }
         if (HashingEmbeddingClient.tokens(question).isEmpty()) {
             throw ApiException.badRequest("question has no searchable words");
         }
-        int k = topK == null ? defaultTopK : topK;
-        Timer.Sample sample = Timer.start(meters);
-        float[] q = mode == HybridRetriever.Mode.TEXT ? null : embeddings.embed(List.of(question)).get(0);
-        List<Hit> hits = retriever.retrieve(question, q, k, lectureId == null ? null : List.of(lectureId), mode);
-        List<Source> sources = new ArrayList<>();
-        for (int i = 0; i < hits.size(); i++) {
-            ChunkStore.StoredChunk c = hits.get(i).chunk();
-            Double sim = hits.get(i).similarity();
-            sources.add(new Source(i + 1, c.lectureId(), c.title(), c.startSeconds(),
-                TranscriptParser.formatTimestamp(c.startSeconds()), link(c.videoUrl(), c.startSeconds()),
-                round(hits.get(i).score(), 4), sim == null ? null : round(sim, 3), c.content()));
-        }
+        return topK == null ? defaultTopK : topK;
+    }
 
-        String retrieval = mode.name().toLowerCase(Locale.ROOT);
-        Answer answer;
-        if (hits.isEmpty()) {
-            answer = new Answer("No indexed lecture passage matches this question.", "empty", retrieval, llm.name(),
-                List.of());
-        } else if (llm.enabled()) {
-            answer = new Answer(llm.complete(SYSTEM_PROMPT, prompt(question, sources)), "generated", retrieval,
-                llm.name(), sources);
-        } else {
-            answer = new Answer(extractive(question, sources), "extractive", retrieval, llm.name(), sources);
+    /**
+     * Retrieves the k best passages, numbered from 1. Recorded as the observation dsaledger.rag.retrieve, with
+     * ranking metrics: dsaledger.rag.retrievals{mode, outcome}, dsaledger.rag.top_similarity (best cosine
+     * similarity among the hits) and dsaledger.rag.agreement (share of hits both searches found; hybrid only).
+     */
+    public List<Source> search(String query, Long lectureId, int k) {
+        return Observation.createNotStarted("dsaledger.rag.retrieve", observations)
+            .contextualName("rag retrieve")
+            .lowCardinalityKeyValue("mode", retrievalMode())
+            .observe(() -> {
+                float[] q = mode == HybridRetriever.Mode.TEXT ? null
+                    : cache.queryVector(embeddings.name(), query, () -> embeddings.embed(List.of(query)).get(0));
+                List<Hit> hits = retriever.retrieve(query, q, k, lectureId == null ? null : List.of(lectureId), mode);
+                recordRanking(hits);
+                List<Source> sources = new ArrayList<>();
+                for (int i = 0; i < hits.size(); i++) {
+                    Hit h = hits.get(i);
+                    ChunkStore.StoredChunk c = h.chunk();
+                    sources.add(new Source(i + 1, c.lectureId(), c.title(), c.startSeconds(),
+                        TranscriptParser.formatTimestamp(c.startSeconds()), link(c.videoUrl(), c.startSeconds()),
+                        round(h.score(), 4), h.similarity() == null ? null : round(h.similarity(), 3),
+                        h.vectorRank(), h.textRank(), c.content()));
+                }
+                return sources;
+            });
+    }
+
+    private void recordRanking(List<Hit> hits) {
+        String m = retrievalMode();
+        meters.counter("dsaledger.rag.retrievals", "mode", m, "outcome", hits.isEmpty() ? "empty" : "hits")
+            .increment();
+        hits.stream().map(Hit::similarity).filter(java.util.Objects::nonNull).max(Double::compare)
+            .ifPresent(best -> meters.summary("dsaledger.rag.top_similarity", "mode", m).record(best));
+        if (mode == HybridRetriever.Mode.HYBRID && !hits.isEmpty()) {
+            meters.summary("dsaledger.rag.agreement").record(
+                (double) hits.stream().filter(Hit::inBoth).count() / hits.size());
         }
-        sample.stop(meters.timer("dsaledger.rag.ask", "mode", answer.mode()));
-        return answer;
+    }
+
+    public String retrievalMode() {
+        return mode.name().toLowerCase(Locale.ROOT);
+    }
+
+    public static String normalisedQuestion(String question) {
+        return RagCache.normalise(question);
+    }
+
+    public LlmClient llm() {
+        return llm;
     }
 
     public String embeddingModel() {
@@ -213,7 +370,7 @@ public class LectureService {
         return Math.round(v * f) / f;
     }
 
-    static String prompt(String question, List<Source> sources) {
+    public static String prompt(String question, List<Source> sources) {
         String context = sources.stream()
             .map(s -> "[S%d | %s | %s]\n%s".formatted(s.n(), s.title(), s.timestamp(), s.excerpt()))
             .collect(Collectors.joining("\n\n"));
@@ -224,7 +381,7 @@ public class LectureService {
      * Without an LLM: pick the (up to) three sentences across the retrieved chunks that share the most
      * words with the question, keep them in source order, and cite where each came from.
      */
-    static String extractive(String question, List<Source> sources) {
+    public static String extractive(String question, List<Source> sources) {
         Set<String> qWords = words(question);
         record Scored(int source, int order, String sentence, double score) {
         }

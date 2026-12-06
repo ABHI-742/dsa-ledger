@@ -1,18 +1,11 @@
 package com.abhi.dsaledger.insights;
 
-import java.time.Clock;
-import java.time.LocalDate;
 import java.util.List;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 import com.abhi.dsaledger.ai.LlmClient;
 import com.abhi.dsaledger.auth.CurrentUser;
-import com.abhi.dsaledger.insights.InsightsCalculator.ProblemFacts;
 import com.abhi.dsaledger.insights.InsightsCalculator.Report;
-import com.abhi.dsaledger.insights.InsightsCalculator.Solve;
-import com.abhi.dsaledger.problem.ProblemRepository;
-import com.abhi.dsaledger.progress.SolvedProblemRepository;
 import com.abhi.dsaledger.rag.LectureRepository;
 import com.abhi.dsaledger.web.WebUrls;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -42,24 +35,19 @@ public class InsightsController {
         sentences: what is going well, the weakest topics, and a concrete plan for the next few days that
         uses the suggested problems. Do not invent numbers that are not in the report.""";
 
-    private final ProblemRepository problems;
-    private final SolvedProblemRepository solved;
+    private final ProgressReports reports;
     private final LectureRepository lectures;
     private final LlmClient llm;
     private final TransactionTemplate tx;
     private final ObjectMapper json;
-    private final Clock clock;
 
-    public InsightsController(ProblemRepository problems, SolvedProblemRepository solved, LectureRepository lectures,
-                              LlmClient llm, TransactionTemplate tx,
-                              ObjectMapper json) {
-        this.problems = problems;
-        this.solved = solved;
+    public InsightsController(ProgressReports reports, LectureRepository lectures, LlmClient llm,
+                              TransactionTemplate tx, ObjectMapper json) {
+        this.reports = reports;
         this.lectures = lectures;
         this.llm = llm;
         this.tx = tx;
         this.json = json;
-        this.clock = Clock.systemUTC();
     }
 
     @GetMapping("/api/me/insights")
@@ -67,14 +55,7 @@ public class InsightsController {
                                  @AuthenticationPrincipal Jwt jwt) {
         long userId = CurrentUser.id(jwt);
         InsightsView base = tx.execute(s -> {
-            List<ProblemFacts> catalog = problems.findAll().stream()
-                .map(p -> new ProblemFacts(p.getId(), p.getSlug(), p.getTitle(), p.getDifficulty(),
-                    Set.copyOf(p.getTopics())))
-                .toList();
-            List<Solve> solves = solved.findAllForUser(userId).stream()
-                .map(x -> new Solve(x.getId().getProblemId(), x.getSolvedAt()))
-                .toList();
-            Report report = InsightsCalculator.calculate(catalog, solves, LocalDate.now(clock));
+            Report report = reports.forUser(userId);
             List<LectureSuggestion> lectureSuggestions = report.weakestTopics().isEmpty() ? List.of()
                 : lectures.findByAnyTopic(report.weakestTopics()).stream().limit(5)
                     .map(l -> new LectureSuggestion(l.getId(), l.getTitle(), WebUrls.orNull(l.getVideoUrl()),

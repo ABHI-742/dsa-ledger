@@ -10,7 +10,7 @@ import org.junit.jupiter.api.Test;
 class LectureServiceTest {
 
     private static Source source(int n, String excerpt) {
-        return new Source(n, 1, "Lecture", 30, "0:30", null, 0.5, 0.5, excerpt);
+        return new Source(n, 1, "Lecture", 30, "0:30", null, 0.5, 0.5, 1, 1, excerpt);
     }
 
     @Test

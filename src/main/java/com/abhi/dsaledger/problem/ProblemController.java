@@ -66,7 +66,7 @@ public class ProblemController {
         return problems.topicCounts();
     }
 
-    static Specification<Problem> filter(Problem.Difficulty difficulty, String topic, String q) {
+    public static Specification<Problem> filter(Problem.Difficulty difficulty, String topic, String q) {
         return (root, query, cb) -> {
             Predicate p = cb.conjunction();
             if (difficulty != null) {

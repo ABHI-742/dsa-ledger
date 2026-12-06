@@ -164,6 +164,21 @@ dsaledger:
     model: ${LLM_MODEL:}
     max-tokens: 600
     timeout: PT30S
+    # Send tools to the provider (the lecture assistant). Some OpenAI-compatible servers do not implement them.
+    tools: ${LLM_TOOLS:true}
+    # Anthropic: mark the system prompt and tools cacheable (cheaper repeated prompts above the provider minimum).
+    prompt-cache: ${LLM_PROMPT_CACHE:true}
+  # Lecture assistant with tools (only when the LLM supports them; otherwise one retrieval and one call).
+  agent:
+    enabled: ${AGENT_ENABLED:true}
+    max-steps: 5          # model turns per question
+    max-tool-calls: 8     # tools run per question
+    max-result-chars: 6000
+  # Redis caches for questions. 0 turns one off. Answers that used the asker's own data are never cached.
+  rag-cache:
+    enabled: ${RAG_CACHE_ENABLED:true}
+    query-embedding-ttl: P1D
+    answer-ttl: ${RAG_ANSWER_CACHE_TTL:PT1H}
   jobs:
     # Every instance runs a worker; SKIP LOCKED keeps them from taking the same job.
     enabled: ${JOBS_ENABLED:true}

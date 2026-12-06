@@ -38,7 +38,7 @@ class AdminProtectionIntegrationTest extends IntegrationTestBase {
         DsaLedgerProperties p = new DsaLedgerProperties(props.jwt(),
             new DsaLedgerProperties.Admin(username, password, requireChange), props.leetcode(), props.rag(),
             props.embedding(), props.llm(), props.jobs(), props.rateLimit(), props.password(), props.loginProtection(),
-            props.account(), props.mail(), props.audit());
+            props.account(), props.mail(), props.audit(), props.agent(), props.ragCache());
         return new AdminBootstrap(p, users, encoder, policy, audit);
     }
 
