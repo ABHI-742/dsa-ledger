@@ -210,6 +210,9 @@ dsaledger:
     # Every other write under /api (POST, PUT, PATCH, DELETE), per user.
     write-per-minute: 120
     write-burst: 60
+    # Rejected access tokens per client IP (forged, expired, ended sessions); checked before the token is.
+    bad-token-per-minute: 30
+    bad-token-burst: 20
     # Per-endpoint limits, checked before everything above (first match wins). key: user (default) or ip.
     routes:
       - name: problem-import       # recomputes every score

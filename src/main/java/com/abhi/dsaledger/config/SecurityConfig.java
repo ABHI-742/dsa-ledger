@@ -17,7 +17,9 @@ import com.abhi.dsaledger.auth.TokenVersionValidator;
 import java.util.List;
 
 
+import com.abhi.dsaledger.ratelimit.BadTokenLimit;
 import com.abhi.dsaledger.ratelimit.RateLimitFilter;
+import org.springframework.security.config.annotation.ObjectPostProcessor;
 import com.abhi.dsaledger.web.ProblemSecurityHandlers;
 import com.abhi.dsaledger.ratelimit.RateLimiter;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -47,7 +49,12 @@ public class SecurityConfig {
                                             DsaLedgerProperties props, ProblemSecurityHandlers problems,
                                             SessionVersions sessions)
         throws Exception {
-        if (props.rateLimit().enabled()) {
+        // Bad tokens are limited per IP around the token check (BadTokenLimit); everything else after it, once the
+        // user is known (RateLimitFilter).
+        BadTokenLimit badTokens = props.rateLimit().enabled()
+            ? new BadTokenLimit(limiter, json, props.rateLimit()) : null;
+        if (badTokens != null) {
+            http.addFilterBefore(badTokens.gate(), BearerTokenAuthenticationFilter.class);
             http.addFilterAfter(new RateLimitFilter(limiter, json, props.rateLimit()),
                 BearerTokenAuthenticationFilter.class);
         }
@@ -76,7 +83,16 @@ public class SecurityConfig {
             .oauth2ResourceServer(o -> o
                 .jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter(sessions)))
                 .authenticationEntryPoint(problems.entryPoint())
-                .accessDeniedHandler(problems.accessDeniedHandler()));
+                .accessDeniedHandler(problems.accessDeniedHandler())
+                .withObjectPostProcessor(new ObjectPostProcessor<BearerTokenAuthenticationFilter>() {
+                    @Override
+                    public <O extends BearerTokenAuthenticationFilter> O postProcess(O filter) {
+                        if (badTokens != null) {
+                            filter.setAuthenticationFailureHandler(badTokens.failureHandler(problems.entryPoint()));
+                        }
+                        return filter;
+                    }
+                }));
         return http.build();
     }
 

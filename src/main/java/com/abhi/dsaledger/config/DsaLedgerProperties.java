@@ -84,7 +84,8 @@ public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag r
     public record RateLimit(boolean enabled, int authPerMinute, int authBurst, int askPerMinute, int askBurst,
                             @DefaultValue("60") int refreshPerMinute, @DefaultValue("20") int refreshBurst,
                             @DefaultValue("120") int writePerMinute, @DefaultValue("60") int writeBurst,
-                            List<Route> routes, @DefaultValue("true") boolean routesEnabled) {
+                            List<Route> routes, @DefaultValue("true") boolean routesEnabled,
+                            @DefaultValue("30") int badTokenPerMinute, @DefaultValue("20") int badTokenBurst) {
 
         /**
          * One endpoint's limit. {@code method}: an HTTP method or {@code *} (default). {@code path}: a Spring path

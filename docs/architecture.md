@@ -143,7 +143,8 @@ flowchart TB
     end
     subgraph Chain["Spring Security filter chain, per request"]
         direction TB
-        F1["Bearer token check<br/>RS256 signature by kid, type, issuer,<br/>audience, payload, session and version"] --> F2["Rate limit<br/>GCRA in Redis"]
+        F0["Bad-token gate<br/>an IP over its bad-token allowance<br/>gets 429 before any token check"] --> F1["Bearer token check<br/>RS256 signature by kid, type, issuer,<br/>audience, payload, session and version;<br/>a rejected token is charged to the IP"]
+        F1 --> F2["Rate limit<br/>GCRA in Redis"]
         F2 --> F3["Authorization<br/>path rules, then a permission<br/>check on every staff method"]
     end
     subgraph App["Inside the app"]
@@ -191,6 +192,7 @@ Endpoints check permissions, never role names. Which role has which permission i
 
 | Threat | Control | Where |
 |---|---|---|
+| Flooding with forged or expired tokens | Rejected tokens limited per IP; past the limit, bearer requests from that IP get 429 before any signature check | `BadTokenLimit` |
 | Password guessing, account spam | 10 requests/min per IP on login, register and password endpoints; same 401 for unknown user and wrong password | `RateLimitFilter`, `PasswordAuthenticator` |
 | Guessing one account from many IPs | Per-account backoff: 5 failures free, then 30 s doubling to 15 min; password not checked while locked; unknown names lock the same way | `LoginThrottle` |
 | Weak or common passwords | At least 10 characters, at most 72 bytes, not on the blocklist (also after stripping digits and symbols around it and undoing swaps like `@`→`a`), not containing the username, not one repeated character | `PasswordPolicy`, `@ValidPassword` |
@@ -268,7 +270,7 @@ The bean is a `DelegatingPasswordEncoder`, so each stored hash starts with the i
 
 ### Rate limits
 
-`RateLimitFilter` applies at most one rule per request, first match wins. Each rule is GCRA in a Redis Lua script: one timestamp per client and rule, an exact `Retry-After`, Redis's clock for every replica. If Redis is unreachable, each replica runs the same algorithm in memory.
+`RateLimitFilter` runs after the token check, so it can count per user, and applies at most one rule per request, first match wins. Each rule is GCRA in a Redis Lua script: one timestamp per client and rule, an exact `Retry-After`, Redis's clock for every replica. If Redis is unreachable, each replica runs the same algorithm in memory.
 
 | Order | Rule | Applies to | Counted per | Default |
 |---|---|---|---|---|
@@ -277,6 +279,8 @@ The bean is a `DelegatingPasswordEncoder`, so each stored hash starts with the i
 | 3 | `refresh` | `POST /api/auth/refresh` | IP | 60/min, burst 20 |
 | 4 | `ask` | `POST /api/lectures/ask` | user | 30/min, burst 10 |
 | 5 | `write` | any other POST, PUT, PATCH or DELETE under `/api` | user (IP when signed out) | 120/min, burst 60 |
+
+**Bad tokens** have their own rule, `bad-token`, applied around the token check by `BadTokenLimit`, because a request with a rejected token never reaches `RateLimitFilter`. Each token the server rejects (bad signature, expired, wrong claims, ended session) takes one cell from the client IP's allowance (30/min, burst 20). Once it is used up, a gate in front of the token check answers 429 to any request from that IP that carries a bearer token, without checking it. Requests without a token (login, refresh, public reads) still pass, so a locked-out client can sign in again; valid tokens from that IP are refused until the allowance refills, which is the price of not checking them. A server-side failure during the check (database down) is not charged.
 
 - Reads are not limited unless a route says so.
 - **Client IP.** Tomcat uses the `X-Forwarded-For` address only when the connection comes from a proxy matching `TRUSTED_PROXIES` (default loopback, which suits Compose). Behind an ingress, set it to the ingress controller's addresses and let only the ingress reach the pods.

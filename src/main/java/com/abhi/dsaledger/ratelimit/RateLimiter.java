@@ -49,6 +49,21 @@ public class RateLimiter {
         return {1, 0}
         """, List.class);
 
+    // The same test without taking a cell: would a request now be allowed? Returns {allowed (1/0), retry-after ms}.
+    private static final RedisScript<List> GCRA_PEEK = RedisScript.of("""
+        local t = redis.call('TIME')
+        local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+        local interval = tonumber(ARGV[1])
+        local burst = tonumber(ARGV[2])
+        local tat = tonumber(redis.call('GET', KEYS[1]) or now)
+        if tat < now then tat = now end
+        local allow_at = tat + interval - interval * burst
+        if now < allow_at then
+          return {0, allow_at - now}
+        end
+        return {1, 0}
+        """, List.class);
+
     private final StringRedisTemplate redis;
     private final MeterRegistry meters;
     private final Map<String, Long> local = new ConcurrentHashMap<>();
@@ -59,7 +74,7 @@ public class RateLimiter {
     }
 
     public Result check(Limit limit, String client) {
-        String key = "dsaledger:rl:" + limit.name() + ":" + client;
+        String key = key(limit, client);
         Result result;
         try {
             List<?> r = redis.execute(GCRA, List.of(key), String.valueOf(limit.intervalMs()),
@@ -70,9 +85,36 @@ public class RateLimiter {
             log.debug("Rate limiter falling back to memory: {}", e.getMessage());
             result = checkLocally(key, limit);
         }
-        meters.counter("dsaledger.ratelimit.decisions", "rule", limit.name(),
-            "outcome", result.allowed() ? "allowed" : "limited").increment();
+        recordDecision(limit, result.allowed());
         return result;
+    }
+
+    /** Counts a decision in {@code dsaledger.ratelimit.decisions{rule, outcome}}; {@link #check} does it itself. */
+    public void recordDecision(Limit limit, boolean allowed) {
+        meters.counter("dsaledger.ratelimit.decisions", "rule", limit.name(),
+            "outcome", allowed ? "allowed" : "limited").increment();
+    }
+
+    /**
+     * Whether {@code client} is within {@code limit} right now, without using any of it. For limits that count
+     * failures: the gate peeks before doing the work, and only a failure is charged with {@link #check}.
+     */
+    public Result peek(Limit limit, String client) {
+        String key = key(limit, client);
+        try {
+            List<?> r = redis.execute(GCRA_PEEK, List.of(key), String.valueOf(limit.intervalMs()),
+                String.valueOf(limit.burst()));
+            return new Result(((Number) r.get(0)).longValue() == 1, ((Number) r.get(1)).longValue(), "redis");
+        } catch (RuntimeException e) {
+            meters.counter("dsaledger.ratelimit.redis_fallbacks").increment();
+            Gcra.Decision d = Gcra.decide(local.get(key), System.currentTimeMillis(), limit.intervalMs(),
+                limit.burst());
+            return new Result(d.allowed(), d.retryAfterMillis(), "memory");
+        }
+    }
+
+    private static String key(Limit limit, String client) {
+        return "dsaledger:rl:" + limit.name() + ":" + client;
     }
 
     private Result checkLocally(String key, Limit limit) {

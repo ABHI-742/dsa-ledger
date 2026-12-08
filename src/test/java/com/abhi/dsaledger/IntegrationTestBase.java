@@ -41,6 +41,7 @@ import org.testcontainers.utility.DockerImageName;
     "dsaledger.rate-limit.ask-per-minute=100000", "dsaledger.rate-limit.ask-burst=100000",
     "dsaledger.rate-limit.refresh-per-minute=100000", "dsaledger.rate-limit.refresh-burst=100000",
     "dsaledger.rate-limit.write-per-minute=100000", "dsaledger.rate-limit.write-burst=100000",
+    "dsaledger.rate-limit.bad-token-per-minute=100000", "dsaledger.rate-limit.bad-token-burst=100000",
     // Route limits off in tests; RateLimitIntegrationTest turns them on with its own.
     "dsaledger.rate-limit.routes-enabled=false",
     // bcrypt's minimum cost keeps the hundreds of test sign-ups fast; production uses 12

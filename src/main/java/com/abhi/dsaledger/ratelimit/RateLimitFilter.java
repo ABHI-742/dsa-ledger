@@ -132,23 +132,29 @@ public class RateLimitFilter extends OncePerRequestFilter {
         if (rule != null) {
             RateLimiter.Result r = limiter.check(rule, client);
             if (!r.allowed()) {
-                long seconds = Math.max(1, (r.retryAfterMillis() + 999) / 1000);
-                ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.TOO_MANY_REQUESTS,
-                    "rate limit '" + rule.name() + "' exceeded; retry in " + seconds + " s");
-                problem.setTitle("Too Many Requests");
-                problem.setInstance(URI.create(path));
-                problem.setProperty("requestId", org.slf4j.MDC.get("requestId"));
-                response.setStatus(429);
-                response.setHeader("Retry-After", String.valueOf(seconds));
-                response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
-                json.writeValue(response.getOutputStream(), problem);
+                reject(request, response, json, rule, r.retryAfterMillis());
                 return;
             }
         }
         chain.doFilter(request, response);
     }
 
-    private static String ip(HttpServletRequest request) {
+    /** Answers 429 with Retry-After and RFC 9457 problem JSON naming the rule. */
+    static void reject(HttpServletRequest request, HttpServletResponse response, ObjectMapper json,
+                       RateLimiter.Limit rule, long retryAfterMillis) throws IOException {
+        long seconds = Math.max(1, (retryAfterMillis + 999) / 1000);
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.TOO_MANY_REQUESTS,
+            "rate limit '" + rule.name() + "' exceeded; retry in " + seconds + " s");
+        problem.setTitle("Too Many Requests");
+        problem.setInstance(URI.create(request.getRequestURI()));
+        problem.setProperty("requestId", org.slf4j.MDC.get("requestId"));
+        response.setStatus(429);
+        response.setHeader("Retry-After", String.valueOf(seconds));
+        response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
+        json.writeValue(response.getOutputStream(), problem);
+    }
+
+    static String ip(HttpServletRequest request) {
         return "ip:" + request.getRemoteAddr();
     }
 
