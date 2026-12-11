@@ -88,12 +88,14 @@ public abstract class IntegrationTestBase {
         // database, so a poller in one could take another's jobs. Tests run their jobs with awaitJob instead.
         r.add("dsaledger.jobs.enabled", () -> "false");
         r.add("dsaledger.jobs.max-attempts", () -> "3");
+        // Tests run the reminder and digest checks themselves, at a chosen moment.
+        r.add("dsaledger.notifications.schedules-enabled", () -> "false");
         r.add("dsaledger.jobs.backoff-base", () -> "PT0.05S");
         r.add("dsaledger.jobs.backoff-max", () -> "PT0.1S");
     }
 
     /** One email the app sent. */
-    public record Mail(String to, String subject, String body) {
+    public record Mail(String to, String subject, String body, java.util.Map<String, String> headers) {
     }
 
     /** Replaces real sending: every message is kept here for tests to read (filter by recipient). */
@@ -102,20 +104,29 @@ public abstract class IntegrationTestBase {
         @Bean
         @Primary
         Mailer capturingMailer() {
-            return (to, subject, body) -> SENT.add(new Mail(to, subject, body));
+            return email -> {
+                if (FAIL_MAIL) {
+                    throw new org.springframework.mail.MailSendException("mail server unavailable (test)");
+                }
+                SENT.add(new Mail(email.to(), email.subject(), email.body(), email.headers()));
+            };
         }
     }
 
     protected static final java.util.List<Mail> SENT = new java.util.concurrent.CopyOnWriteArrayList<>();
 
+    /** While true, every send fails as if the mail server were down. Reset it in a finally block. */
+    protected static volatile boolean FAIL_MAIL;
+
     protected static java.util.List<Mail> mailTo(String address) {
         return SENT.stream().filter(m -> m.to().equalsIgnoreCase(address)).toList();
     }
 
-    /** Runs every queued account email in this context (the poller is off in tests). */
+    /** Runs every queued email in this context (the poller is off in tests). */
     protected void sendQueuedEmails() throws InterruptedException {
         for (Long id : jdbcForJobs.queryForList(
-            "SELECT id FROM job WHERE type = 'account-email' AND status = 'QUEUED' ORDER BY id", Long.class)) {
+            "SELECT id FROM job WHERE type IN ('notification', 'account-email') AND status = 'QUEUED' ORDER BY id",
+            Long.class)) {
             awaitJob(id);
         }
     }

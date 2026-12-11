@@ -76,7 +76,8 @@ public class LectureController {
     @ResponseStatus(HttpStatus.ACCEPTED)
     public LectureService.Submitted ingest(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody IngestRequest req) {
         LectureService.Submitted submitted = service.submit(req.title().trim(), req.videoUrl(),
-            req.topics().stream().map(t -> t.trim().toLowerCase()).collect(Collectors.toSet()), req.transcript());
+            req.topics().stream().map(t -> t.trim().toLowerCase()).collect(Collectors.toSet()), req.transcript(),
+            CurrentUser.id(jwt));
         audit.recordStaffAction(SecurityEventType.LECTURE_ADDED, jwt, Map.of("title", req.title().trim()));
         return submitted;
     }
@@ -86,7 +87,7 @@ public class LectureController {
     @PreAuthorize("hasAuthority('lectures:write')")
     @ResponseStatus(HttpStatus.ACCEPTED)
     public LectureService.Reindex reindex(@AuthenticationPrincipal Jwt jwt) {
-        LectureService.Reindex r = service.reindexStale();
+        LectureService.Reindex r = service.reindexStale(CurrentUser.id(jwt));
         audit.recordStaffAction(SecurityEventType.LECTURES_REINDEXED, jwt, Map.of());
         return r;
     }

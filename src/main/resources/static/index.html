@@ -83,6 +83,8 @@
       <input name="newPassword" type="password" placeholder="New password (10+ characters)" required autocomplete="new-password">
       <button>Set new password</button>
     </form>
+    <div id="unsubscribe" class="card" hidden><span id="unsubscribe-text"></span>
+      <button type="button" id="unsubscribe-confirm">Unsubscribe</button></div>
     <div id="profile"></div>
     <div id="security" hidden>
       <form id="change-password" class="row">
@@ -101,6 +103,14 @@
         <button type="button" id="end-all">Log out everywhere</button></div>
       <h3>Recent account activity</h3>
       <ul id="activity-list"></ul>
+      <h3 id="notifications-heading">Email notifications</h3>
+      <form id="notification-settings" class="stack">
+        <label>Time zone (for reminders, digests and streaks) <input name="timeZone" placeholder="Europe/Berlin" maxlength="64"></label>
+        <div id="notification-kinds"></div>
+        <button>Save</button>
+      </form>
+      <h3>Recent emails</h3>
+      <ul id="notification-list"></ul>
     </div>
     <form id="link-leetcode" class="row">
       <input name="username" placeholder="LeetCode username">

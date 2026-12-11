@@ -1,6 +1,8 @@
 package com.abhi.dsaledger.sync;
 
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -10,6 +12,8 @@ import java.util.stream.Collectors;
 import com.abhi.dsaledger.config.DsaLedgerProperties;
 import com.abhi.dsaledger.jobs.JobQueue;
 import com.abhi.dsaledger.leaderboard.ScoreService;
+import com.abhi.dsaledger.notify.NotificationType;
+import com.abhi.dsaledger.notify.Notifications;
 import com.abhi.dsaledger.problem.Problem;
 import com.abhi.dsaledger.problem.ProblemRepository;
 import com.abhi.dsaledger.progress.SolvedProblem;
@@ -45,13 +49,16 @@ public class LeetCodeSyncService {
     private final JobQueue jobs;
     private final TransactionTemplate tx;
     private final MeterRegistry meters;
+    private final Notifications notifications;
     private final int limit;
     private final int maxAttempts;
 
     public LeetCodeSyncService(LeetCodeGateway leetCode, AppUserRepository users, ProblemRepository problems,
                                SolvedProblemRepository solved, ScoreService scores, JobQueue jobs,
-                               TransactionTemplate tx, MeterRegistry meters, DsaLedgerProperties props) {
+                               TransactionTemplate tx, MeterRegistry meters, DsaLedgerProperties props,
+                               Notifications notifications) {
         this.leetCode = leetCode;
+        this.notifications = notifications;
         this.users = users;
         this.problems = problems;
         this.solved = solved;
@@ -126,8 +133,14 @@ public class LeetCodeSyncService {
         tx.executeWithoutResult(s -> users.findById(userId).ifPresent(u -> u.markSyncRetrying(error)));
     }
 
+    /** Records the final failure, and tells the user (at most once a day, whatever the schedule). */
     public void markFailed(long userId, String error) {
-        tx.executeWithoutResult(s -> users.findById(userId).ifPresent(u -> u.markSyncFailed(error)));
+        tx.executeWithoutResult(s -> users.findById(userId).ifPresent(u -> {
+            u.markSyncFailed(error);
+            notifications.queue(userId, NotificationType.SYNC_FAILED,
+                Map.of("leetcodeUsername", String.valueOf(u.getLeetcodeUsername()), "error", String.valueOf(error)),
+                Notifications.Key.once("sync-failed:" + userId + ":" + LocalDate.now(ZoneOffset.UTC)));
+        }));
         log.warn("LeetCode sync failed for user {}: {}", userId, error);
     }
 
@@ -145,7 +158,15 @@ public class LeetCodeSyncService {
         if (inserted > 0) {
             scores.recompute(userId);
         }
-        users.findById(userId).ifPresent(u -> u.markSyncOk(Instant.now()));
+        int newlySolved = inserted;
+        users.findById(userId).ifPresent(u -> {
+            u.markSyncOk(Instant.now());
+            if (newlySolved > 0) {
+                notifications.queue(userId, NotificationType.SYNC_COMPLETED,
+                    Map.of("newlySolved", newlySolved, "leetcodeUsername", String.valueOf(u.getLeetcodeUsername())),
+                    Notifications.Key.collapsePending("sync-completed:" + userId));
+            }
+        });
         return new SyncResult("OK", earliest.size(), matches.size(), inserted, null);
     }
 }

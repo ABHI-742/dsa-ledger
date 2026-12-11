@@ -132,6 +132,13 @@ dsaledger:
     # smtp (uses spring.mail.*) or log (development only: messages, reset links included, go to the log)
     provider: ${MAIL_PROVIDER:log}
     from: ${MAIL_FROM:DSA Ledger <no-reply@localhost>}
+  notifications:
+    # Hourly checks for streak reminders and weekly digests (both opt-in per user), on one instance at a time.
+    schedules-enabled: ${NOTIFICATION_SCHEDULES_ENABLED:true}
+    reminder-hour: 20     # local time of the learner
+    digest-day: MONDAY
+    digest-hour: 8
+    retention: ${NOTIFICATION_RETENTION:P90D}   # how long the delivery log is kept
   audit:
     retention: ${AUDIT_RETENTION:P365D}
   login-protection:

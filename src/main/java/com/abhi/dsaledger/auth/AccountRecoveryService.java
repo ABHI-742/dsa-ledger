@@ -13,6 +13,7 @@ import java.util.Optional;
 
 import com.abhi.dsaledger.audit.SecurityAudit;
 import com.abhi.dsaledger.audit.SecurityEventType;
+import com.abhi.dsaledger.notify.SecurityAlerts;
 import com.abhi.dsaledger.config.DsaLedgerProperties;
 import com.abhi.dsaledger.mail.AccountEmails;
 import com.abhi.dsaledger.ratelimit.RateLimiter;
@@ -57,13 +58,16 @@ public class AccountRecoveryService {
     private final LoginThrottle throttle;
     private final RateLimiter limiter;
     private final SecurityAudit audit;
+    private final SecurityAlerts alerts;
     private final TransactionTemplate tx;
     private final RateLimiter.Limit perAddress;
 
     public AccountRecoveryService(AppUserRepository users, AccountTokens tokens, AccountEmails emails,
                                   PasswordPolicy policy, PasswordEncoder encoder, PasswordAuthenticator authenticator,
                                   CredentialService credentials, LoginThrottle throttle, RateLimiter limiter,
-                                  SecurityAudit audit, TransactionTemplate tx, DsaLedgerProperties props) {
+                                  SecurityAudit audit, SecurityAlerts alerts, TransactionTemplate tx,
+                                  DsaLedgerProperties props) {
+        this.alerts = alerts;
         this.users = users;
         this.tokens = tokens;
         this.emails = emails;
@@ -148,6 +152,7 @@ public class AccountRecoveryService {
             throw new FieldErrorsException("currentPassword", List.of("is incorrect"));
         }
         boolean hadVerified = current.isEmailVerified();
+        String previousVerified = hadVerified ? current.getEmail() : null;
         tx.executeWithoutResult(status -> {
             AppUser user = users.findById(account.id()).orElseThrow();
             user.changeEmail(email.trim());
@@ -159,6 +164,7 @@ public class AccountRecoveryService {
         });
         audit.record(SecurityEventType.EMAIL_CHANGED, userId, account.username(),
             Map.of("previousWasVerified", hadVerified));
+        alerts.emailChanged(userId, previousVerified, email.trim());
     }
 
     private ApiException rejectedReset() {

@@ -16,6 +16,7 @@ import java.util.UUID;
 
 import com.abhi.dsaledger.audit.SecurityAudit;
 import com.abhi.dsaledger.audit.SecurityEventType;
+import com.abhi.dsaledger.notify.SecurityAlerts;
 import com.abhi.dsaledger.config.DsaLedgerProperties;
 import com.abhi.dsaledger.config.SessionProperties;
 import com.abhi.dsaledger.web.ApiException;
@@ -69,11 +70,13 @@ public class RefreshTokenService {
     private final MeterRegistry meters;
     private final SessionVersions sessions;
     private final SecurityAudit audit;
+    private final SecurityAlerts alerts;
     private final Duration ttl;
     private final Duration sessionMaxAge;
 
     public RefreshTokenService(JdbcTemplate jdbc, MeterRegistry meters, SessionVersions sessions, SecurityAudit audit,
-                               DsaLedgerProperties props, SessionProperties sessionProps) {
+                               SecurityAlerts alerts, DsaLedgerProperties props, SessionProperties sessionProps) {
+        this.alerts = alerts;
         this.jdbc = jdbc;
         this.meters = meters;
         this.sessions = sessions;
@@ -119,6 +122,7 @@ public class RefreshTokenService {
             log.warn("Refresh token reuse for user {}: revoked {} tokens in family {}", row.userId(), n, row.familyId());
             audit.record(SecurityEventType.REFRESH_TOKEN_REUSE, row.userId(), null,
                 Map.of("session", row.familyId().toString(), "revokedTokens", n));
+            alerts.sessionReused(row.userId(), row.familyId(), n);
             throw invalid();
         }
         jdbc.update("UPDATE refresh_token SET used_at = now() WHERE id = ?", row.id());

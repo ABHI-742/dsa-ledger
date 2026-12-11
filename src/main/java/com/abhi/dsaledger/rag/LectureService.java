@@ -182,13 +182,18 @@ public class LectureService {
      * index it, nor a job pointing at a lecture that was rolled back.
      */
     public Submitted submit(String title, String videoUrl, Set<String> topics, String transcript) {
+        return submit(title, videoUrl, topics, transcript, null);
+    }
+
+    /** {@code requestedBy}: the staff member told when indexing finishes or fails (null: no one). */
+    public Submitted submit(String title, String videoUrl, Set<String> topics, String transcript, Long requestedBy) {
         if (TranscriptParser.parse(transcript).isEmpty()) {
             throw ApiException.badRequest("transcript has no text");
         }
         return tx.execute(s -> {
             Lecture saved = lectures.save(new Lecture(title, videoUrl, topics));
             chunks.saveTranscript(saved.getId(), transcript);
-            long jobId = enqueueIndex(saved.getId());
+            long jobId = enqueueIndex(saved.getId(), requestedBy, false);
             return new Submitted(saved.getId(), jobId, saved.getStatus().name());
         });
     }
@@ -201,6 +206,11 @@ public class LectureService {
     }
 
     public Reindex reindexStale() {
+        return reindexStale(null);
+    }
+
+    /** {@code requestedBy} is told about lectures that fail to re-index (not about each one that succeeds). */
+    public Reindex reindexStale(Long requestedBy) {
         List<Long> queued = new ArrayList<>();
         List<Long> skipped = new ArrayList<>();
         for (Lecture l : lectures.findAll()) {
@@ -209,7 +219,7 @@ public class LectureService {
             }
             // Lectures added before transcripts were stored cannot be rebuilt; they keep their old chunks.
             if (chunks.hasTranscript(l.getId())) {
-                enqueueIndex(l.getId());
+                enqueueIndex(l.getId(), requestedBy, true);
                 queued.add(l.getId());
             } else {
                 skipped.add(l.getId());
@@ -218,8 +228,12 @@ public class LectureService {
         return new Reindex(embeddings.name(), queued, skipped);
     }
 
-    private long enqueueIndex(long lectureId) {
-        return jobs.enqueue(LectureIndexJob.TYPE, Map.of("lectureId", lectureId), null,
+    private long enqueueIndex(long lectureId, Long requestedBy, boolean reindex) {
+        Map<String, Object> payload = new java.util.HashMap<>(Map.of("lectureId", lectureId, "reindex", reindex));
+        if (requestedBy != null) {
+            payload.put("requestedBy", requestedBy);
+        }
+        return jobs.enqueue(LectureIndexJob.TYPE, payload, requestedBy,
             LectureIndexJob.TYPE + ":" + lectureId, maxAttempts);
     }
 

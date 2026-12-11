@@ -6,6 +6,7 @@ import java.util.Map;
 
 import com.abhi.dsaledger.audit.SecurityAudit;
 import com.abhi.dsaledger.audit.SecurityEventType;
+import com.abhi.dsaledger.notify.SecurityAlerts;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.ProviderManager;
@@ -34,11 +35,13 @@ public class PasswordAuthenticator {
     private final AuthenticationManager manager;
     private final LoginThrottle throttle;
     private final SecurityAudit audit;
+    private final SecurityAlerts alerts;
 
     public PasswordAuthenticator(AccountService accounts, PasswordEncoder passwordEncoder, LoginThrottle throttle,
-                                 SecurityAudit audit) {
+                                 SecurityAudit audit, SecurityAlerts alerts) {
         this.throttle = throttle;
         this.audit = audit;
+        this.alerts = alerts;
         DaoAuthenticationProvider provider = new DaoAuthenticationProvider(passwordEncoder);
         provider.setUserDetailsService(accounts);
         provider.setUserDetailsPasswordService(accounts);
@@ -66,10 +69,12 @@ public class PasswordAuthenticator {
             if (lock > 0) {
                 audit.record(SecurityEventType.LOGIN_LOCKED_OUT, null, username,
                     Map.of("purpose", purpose, "lockSeconds", (lock + 999) / 1000));
+                alerts.lockedOut(username, (lock + 999) / 1000);
             }
             throw e;
         }
         throttle.reset(username);
+        alerts.beforeSuccessfulLogin(account.id(), purpose); // compares with earlier logins, so before recording
         audit.record(SecurityEventType.LOGIN_SUCCEEDED, account.id(), account.username(), detail);
         return account;
     }

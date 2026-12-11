@@ -2,6 +2,7 @@ package com.abhi.dsaledger.insights;
 
 import java.time.Clock;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Set;
 
@@ -13,17 +14,22 @@ import com.abhi.dsaledger.progress.SolvedProblemRepository;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
-/** A user's progress report (coverage, streaks, weakest topics, next problems), from the catalog and their solves. */
+/**
+ * A user's progress report (coverage, streaks, weakest topics, next problems), from the catalog and their solves.
+ * Days and streaks follow the user's time zone.
+ */
 @Component
 public class ProgressReports {
 
     private final ProblemRepository problems;
     private final SolvedProblemRepository solved;
+    private final UserTimeZones zones;
     private final Clock clock = Clock.systemUTC();
 
-    public ProgressReports(ProblemRepository problems, SolvedProblemRepository solved) {
+    public ProgressReports(ProblemRepository problems, SolvedProblemRepository solved, UserTimeZones zones) {
         this.problems = problems;
         this.solved = solved;
+        this.zones = zones;
     }
 
     @Transactional(readOnly = true)
@@ -35,6 +41,7 @@ public class ProgressReports {
         List<Solve> solves = solved.findAllForUser(userId).stream()
             .map(x -> new Solve(x.getId().getProblemId(), x.getSolvedAt()))
             .toList();
-        return InsightsCalculator.calculate(catalog, solves, LocalDate.now(clock));
+        ZoneId zone = zones.of(userId);
+        return InsightsCalculator.calculate(catalog, solves, LocalDate.now(clock.withZone(zone)), zone);
     }
 }

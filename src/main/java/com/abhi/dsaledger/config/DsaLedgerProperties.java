@@ -10,7 +10,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag rag, Embedding embedding, Llm llm,
                                   Jobs jobs, RateLimit rateLimit, Password password,
                                   LoginProtection loginProtection, Account account, Mail mail, Audit audit,
-                                  @DefaultValue Agent agent, @DefaultValue RagCache ragCache) {
+                                  @DefaultValue Agent agent, @DefaultValue RagCache ragCache,
+                                  @DefaultValue Notifications notifications) {
 
     /**
      * Access tokens: signed with an asymmetric key from {@code signingKeys} (a JWK Set as JSON) or
@@ -51,6 +52,16 @@ public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag r
 
     /** {@code provider}: smtp (spring.mail.* settings) or log (writes messages to the log; development only). */
     public record Mail(String provider, String from) {
+    }
+
+    /**
+     * Notifications. {@code schedulesEnabled}: run the hourly streak-reminder and digest checks (one instance at a
+     * time). Reminders go out at {@code reminderHour} and digests on {@code digestDay} at {@code digestHour}, both in
+     * the learner's time zone. Delivery records are deleted after {@code retention}.
+     */
+    public record Notifications(@DefaultValue("true") boolean schedulesEnabled, @DefaultValue("20") int reminderHour,
+                                @DefaultValue("MONDAY") java.time.DayOfWeek digestDay,
+                                @DefaultValue("8") int digestHour, @DefaultValue("P90D") Duration retention) {
     }
 
     public record Audit(Duration retention) {

@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Set;
 
@@ -92,10 +94,36 @@ class InsightsCalculatorTest {
     }
 
     @Test
-    void streakDaysAreUtc() {
+    void streakDaysAreUtcByDefault() {
         // 23:30 UTC on Dec 3 and 00:30 UTC on Dec 4 are two days.
         List<Solve> solves = List.of(new Solve(1, Instant.parse("2026-12-03T23:30:00Z")),
             new Solve(2, Instant.parse("2026-12-04T00:30:00Z")));
         assertThat(InsightsCalculator.streaks(solves, TODAY).current()).isEqualTo(2);
+    }
+
+    @Test
+    void streakDaysFollowTheLearnersTimeZone() {
+        // The same two solves are one evening in New York (18:30 and 19:30 on Dec 3): one day, not two.
+        List<Solve> solves = List.of(new Solve(1, Instant.parse("2026-12-03T23:30:00Z")),
+            new Solve(2, Instant.parse("2026-12-04T00:30:00Z")));
+        ZoneId newYork = ZoneId.of("America/New_York");
+        assertThat(InsightsCalculator.streaks(solves, LocalDate.of(2026, 12, 3), newYork))
+            .isEqualTo(new Streaks(1, 1, 1));
+        // And 01:00 in Kolkata on Dec 5 is still Dec 4 in UTC: a solve then extends a Dec 4 (UTC) streak only in UTC.
+        List<Solve> late = List.of(new Solve(1, Instant.parse("2026-12-03T12:00:00Z")),
+            new Solve(2, Instant.parse("2026-12-04T19:30:00Z")));
+        ZoneId kolkata = ZoneId.of("Asia/Kolkata");
+        assertThat(InsightsCalculator.streaks(late, LocalDate.of(2026, 12, 5), kolkata).current()).isEqualTo(1);
+        assertThat(InsightsCalculator.streaks(late, LocalDate.of(2026, 12, 4), ZoneOffset.UTC).current()).isEqualTo(2);
+    }
+
+    @Test
+    void timeZonesMustBeRegionNamesOrUtc() {
+        assertThat(UserTimeZones.parse("Europe/Berlin")).contains(ZoneId.of("Europe/Berlin"));
+        assertThat(UserTimeZones.parse("UTC")).isPresent();
+        assertThat(UserTimeZones.parse("+05:30")).isEmpty();
+        assertThat(UserTimeZones.parse("Mars/Olympus")).isEmpty();
+        assertThat(UserTimeZones.parse("")).isEmpty();
+        assertThat(UserTimeZones.parse(null)).isEmpty();
     }
 }

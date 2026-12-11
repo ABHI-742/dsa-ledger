@@ -86,6 +86,7 @@ flowchart LR
         lsvc["LectureService"]
         agent["LectureAgent + tools"]
         reports["ProgressReports"]
+        notify["Notifications<br/>+ SecurityAlerts"]
     end
     subgraph infra["Infrastructure"]
         queue["JobQueue + JobWorker"]
@@ -117,9 +118,14 @@ flowchart LR
     lbs --> idx
     queue --> sync
     queue --> lsvc
+    auth --> notify
+    sync --> notify
+    lsvc --> notify
+    notify --> queue
+    queue --> notify
 ```
 
-`queue → sync` and `queue → lsvc` are job handlers (`LeetCodeSyncJob`, `LectureIndexJob`). The queue knows neither service; it only calls the `JobHandler` interface they implement.
+`queue → sync`, `queue → lsvc` and `queue → notify` are job handlers (`LeetCodeSyncJob`, `LectureIndexJob`, `NotificationJob`). The queue knows none of these services; it only calls the `JobHandler` interface they implement.
 
 ### Rules for internal calls
 
@@ -345,12 +351,12 @@ sequenceDiagram
     participant U as User
     participant API as AccountRecoveryController
     participant Q as Job queue
-    participant J as AccountEmailJob
+    participant J as NotificationJob
     participant M as Mail server
     U->>API: POST /api/auth/password-reset {email}
     API->>API: per-address limit (3/h), find verified address
     opt verified address found
-        API->>Q: enqueue account-email {userId, PASSWORD_RESET}
+        API->>Q: notification PASSWORD_RESET + its job
     end
     API-->>U: 202, same body either way
     Q->>J: run job
@@ -362,7 +368,7 @@ sequenceDiagram
     API-->>U: 204, then a "password changed" notice by email
 ```
 
-- Mail is never sent inside a request. The job creates the token at send time, so the job table never holds a usable token, and the response takes the same time whether or not the address has an account.
+- Mail is never sent inside a request (see [Notifications](#notifications)). The email is rendered at send time, which creates the token, so neither the job nor the notification table ever holds a usable token, and the response takes the same time whether or not the address has an account.
 - The token goes in the URL fragment (`#reset-password=...`), which browsers send neither to servers nor in `Referer`.
 - Only verified addresses get reset links, and only verified addresses must be unique. Changing the email needs the current password and cancels links sent to the old address.
 - `MAIL_PROVIDER=log` writes messages to the log for development. Compose uses Mailpit (UI on port 8025).
@@ -505,13 +511,63 @@ sequenceDiagram
 |---|---|---|
 | `leetcode-sync` | `POST /api/me/sync`; every 6 h for linked users when `LEETCODE_SYNC_ENABLED` | Reads recent accepted submissions, records matches, recomputes the score |
 | `lecture-index` | `POST /api/admin/lectures`, reindex | Parses, chunks, embeds (reusing known vectors) and swaps a lecture's chunks |
-| `account-email` | registration with an email, password reset, email change | Creates the token and sends the mail |
+| `notification` | every email: account links, security alerts, sync and lecture results, reminders and digests | Renders and sends one notification, records the outcome |
+| `account-email` | older versions only (kept for jobs queued before an upgrade) | Turns itself into a notification |
 
 - Retry delay: `base × 2^(attempt − 1)` (base 5 s), capped at 10 minutes, then a random point in its upper half (equal jitter). 5 attempts by default.
 - Only the lease holder can finish a job (`AND locked_by = ?`), so a worker presumed dead cannot overwrite a newer result.
 - A partial unique index on `dedupe_key` allows one pending job per key: repeated "sync now" clicks return the same job.
 - Scheduled tasks (queue all syncs, leaderboard reconcile, purges of jobs, tokens, idempotency keys and old audit rows) run under ShedLock: one replica per tick. The poll loop is not locked, so every replica takes jobs.
 - On shutdown the worker stops claiming and waits up to 20 s for running jobs; anything still running is taken over when its lease expires.
+
+### Notifications
+
+Every email goes through one path (`notify` package): something happens, a `notification` row is written, and a `notification` job delivers it.
+
+```mermaid
+flowchart LR
+    subgraph sources["What happens"]
+        A["Account: verify email,<br/>reset, password changed"]
+        S["Security: new browser,<br/>lockout, stolen session,<br/>email changed"]
+        Y["LeetCode sync failed<br/>or found new solves"]
+        L["Lecture ready or failed<br/>(told to who added it)"]
+        H["Hourly check (ShedLock):<br/>streak reminder, weekly digest"]
+    end
+    N["Notifications.queue<br/>skip if turned off,<br/>dedupe or collapse"]
+    T[("notification row<br/>PENDING")]
+    J["NotificationJob<br/>still applies? render, send"]
+    M["Mail server<br/>(Mailpit locally)"]
+    R[("SENT, SKIPPED<br/>with reason, or FAILED")]
+    A --> N
+    S --> N
+    Y --> N
+    L --> N
+    H --> N
+    N --> T
+    T -->|"job, same transaction"| J
+    J --> M
+    J --> R
+```
+
+| Kind | Who gets it | Default | When |
+|---|---|---|---|
+| `VERIFY_EMAIL`, `PASSWORD_RESET`, `PASSWORD_CHANGED` | the user | always | as before: on sign-up or email change, on request, after a change or reset |
+| `EMAIL_CHANGED` | the previous address, if it was verified | always | the address was changed |
+| `ACCOUNT_LOCKED` | the account owner | always | wrong passwords started a lock; at most one an hour |
+| `SESSION_REUSED` | the user | always | a refresh token was reused and its session ended |
+| `NEW_SIGN_IN` | the user | on | a login from a User-Agent the account has not logged in with before (not the first login) |
+| `SYNC_FAILED` / `SYNC_COMPLETED` | the user | on / off | a sync gave up (once a day at most) / a sync recorded new solves |
+| `LECTURE_READY` / `LECTURE_FAILED` | the staff member who added or re-indexed it | on | a new lecture is indexed / any indexing gave up |
+| `STREAK_REMINDER` | the user | off | at 20:00 local time, if they have a streak and nothing solved today |
+| `WEEKLY_DIGEST` | the user | off | Monday 08:00 local time: week's solves, totals, streak, rank, weakest topics, three suggestions |
+
+- **Transactions.** `Notifications.queue` joins the caller's transaction: a sync's "new solves" email exists exactly when its solves were committed. Security alerts use their own transaction instead, because the request that triggers them often fails on purpose (a refused login), and a failure to queue one is logged but never fails sign-in.
+- **Repeats.** A `dedupe_key` allows one notification ever (`streak:<user>:<local date>`, `digest:<user>:<ISO week>`, `session-reused:<session>`); a `collapse_key` allows one pending (repeated reset requests). Both are unique indexes, so concurrent writers cannot slip past them.
+- **Decided at send time.** The job checks the user's preference again, that the address is verified (only the verification email goes to an unverified one) and that the message still applies (a streak reminder for someone who has solved since is skipped with "already solved today"). Skips are recorded with their reason.
+- **Delivery** is at least once: retried with backoff for 5 attempts, then `FAILED` with the error. A crash after the mail server accepted a message but before it was marked sent sends it again.
+- **Preferences and unsubscribe.** `GET/PUT /api/me/notification-settings` lists every kind and sets the time zone. Kinds that are not required carry an unsubscribe link and `List-Unsubscribe` / `List-Unsubscribe-Post` headers (RFC 8058). The link holds the user id, the kind and the user's random `unsubscribe_secret`, compared in constant time; it can only turn that kind off. It works only by POST, so a mail scanner that opens links unsubscribes no one: the link opens the web page, which asks first.
+- **Time zones.** Each user has an IANA time zone (default UTC). Reminders, digests and streaks follow it, so a streak day is the learner's day.
+- **History.** Users see their recent notifications at `GET /api/me/notifications`; admins (`audit:read`) query all at `GET /api/admin/notifications?status=FAILED`. Rows are deleted after `NOTIFICATION_RETENTION` (90 days).
 
 ---
 
@@ -688,6 +744,7 @@ Answers built with a personal tool, fallback answers and cut-off answers are nev
 | Area | Metrics |
 |---|---|
 | Jobs | `dsaledger.jobs.run{type, outcome}` |
+| Notifications | `dsaledger.notifications.queued{type, outcome}` (queued, duplicate, turned_off); `dsaledger.notifications{type, outcome}` (sent, skipped, send_error, failed); `dsaledger.notifications.delay{type}` (queued to sent); `dsaledger.notifications.alert_failures` |
 | LeetCode | `dsaledger.sync.runs{outcome}`, `dsaledger.sync.new_solves`, `resilience4j_*{name="leetcode"}` |
 | Auth | `dsaledger.auth.login_failures`, `.lockouts`, `.refresh_reuse`, `.password_changes`, `.password_rehash`, Redis fallbacks; `dsaledger.password.breach_check{outcome}`; `dsaledger.audit.events{type}` |
 | Rate limits, idempotency | `dsaledger.ratelimit.decisions{rule, outcome}`, `.redis_fallbacks`; `dsaledger.idempotency{outcome}` |
@@ -724,6 +781,7 @@ Flyway owns the schema; JPA validates against it.
 | V12 | `http(s)`-only problem and lecture links (`NOT VALID`, so only new and changed rows are checked) |
 | V13 | SHA-256 of each chunk's text, for vector reuse |
 | V14 | `rag_index_version`, the answer-cache version raised with every index change |
+| V15 | Notifications (the delivery log, with unique dedupe and pending-collapse keys), preferences, each user's time zone and unsubscribe secret |
 
 ---
 

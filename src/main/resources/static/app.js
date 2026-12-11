@@ -258,7 +258,30 @@ async function loadSecurity() {
   const events = await api('/api/me/security-events?limit=15');
   $('#activity-list').replaceChildren(...events.map((ev) => el('li', {},
     `${new Date(ev.occurredAt).toLocaleString()} ${ev.type.toLowerCase().replaceAll('_', ' ')} from ${ev.ip || '?'}`)));
+  loadNotifications();
 }
+async function loadNotifications() {
+  try {
+    const s = await api('/api/me/notification-settings');
+    $('#notification-settings').elements.timeZone.value = s.timeZone;
+    $('#notification-kinds').replaceChildren(...s.kinds.map((k) => el('label', {},
+      el('input', { type: 'checkbox', name: k.type, ...(k.enabled ? { checked: '' } : {}), ...(k.required ? { disabled: '' } : {}) }),
+      ` ${k.description}${k.required ? ' (always sent)' : ''}`)));
+    if (!s.emailVerified) $('#notification-kinds').prepend(el('p', {}, 'Emails go only to a verified address: set and confirm one above.'));
+    const sent = await api('/api/me/notifications?limit=10');
+    $('#notification-list').replaceChildren(...sent.map((n) => el('li', {},
+      `${new Date(n.createdAt).toLocaleString()} ${n.type.toLowerCase().replaceAll('_', ' ')}: ${n.status.toLowerCase()}${n.reason ? ' (' + n.reason + ')' : ''}`)));
+  } catch (e) { say(e.message); }
+}
+$('#notification-settings').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const enabled = {};
+  for (const box of $('#notification-kinds').querySelectorAll('input[type=checkbox]:not([disabled])')) enabled[box.name] = box.checked;
+  try {
+    await api('/api/me/notification-settings', { method: 'PUT', body: { timeZone: e.target.elements.timeZone.value.trim() || null, enabled } });
+    say('Notification settings saved'); loadNotifications();
+  } catch (err) { say(err.message); }
+});
 $('#change-password').addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = new FormData(e.target);
@@ -288,6 +311,28 @@ $('#forgot').addEventListener('submit', async (e) => {
 // Links in account emails carry their token in the URL fragment, which browsers never send to servers.
 let resetToken = null;
 async function handleEmailLink() {
+  if (location.hash === '#notifications') {
+    document.querySelector('#tabs button[data-tab="account"]')?.click();
+    $('#notifications-heading').scrollIntoView();
+    if (!state.token) say('Log in to choose which emails you get');
+    return;
+  }
+  const u = location.hash.match(/^#unsubscribe=([0-9A-Za-z_.]+)$/);
+  if (u) {
+    history.replaceState(null, '', location.pathname);
+    document.querySelector('#tabs button[data-tab="account"]')?.click();
+    // Ask first: mail scanners open links, and only a person should unsubscribe.
+    const kind = u[1].split('.')[1] || '';
+    $('#unsubscribe-text').textContent = `Stop emails of the kind "${kind.toLowerCase().replaceAll('_', ' ')}"?`;
+    $('#unsubscribe').hidden = false;
+    $('#unsubscribe-confirm').onclick = async () => {
+      try {
+        const r = await api('/api/notifications/unsubscribe?token=' + encodeURIComponent(u[1]), { method: 'POST' });
+        $('#unsubscribe').hidden = true; say(`Unsubscribed: ${r.description}. You can turn it back on under Account.`);
+      } catch (e) { say(e.message); }
+    };
+    return;
+  }
   const m = location.hash.match(/^#(reset-password|verify-email)=([A-Za-z0-9_-]+)$/);
   if (!m) return;
   history.replaceState(null, '', location.pathname);

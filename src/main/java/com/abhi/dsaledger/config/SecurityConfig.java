@@ -73,6 +73,8 @@ public class SecurityConfig {
                 .requestMatchers(HttpMethod.GET, "/.well-known/jwks.json").permitAll()
                 .requestMatchers("/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html").permitAll()
                 .requestMatchers("/api/auth/**").permitAll()
+                // Unsubscribe links work signed out: the link's own secret is the credential.
+                .requestMatchers(HttpMethod.POST, "/api/notifications/unsubscribe").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/problems/**", "/api/topics", "/api/leaderboard",
                     "/api/lectures").permitAll()
                 // A first gate: staff roles only. Each admin method then checks its own permission.

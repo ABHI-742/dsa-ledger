@@ -47,7 +47,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
     /** Endpoints that check a password or a secret token: limited per client IP. */
     static final Set<String> AUTH_PATHS = Set.of("/api/auth/login", "/api/auth/register",
         "/api/auth/password-reset", "/api/auth/password-reset/confirm",
-        "/api/auth/email/verify", "/api/me/password", "/api/me/email");
+        "/api/auth/email/verify", "/api/me/password", "/api/me/email", "/api/notifications/unsubscribe");
 
     private static final Set<String> WRITES = Set.of("POST", "PUT", "PATCH", "DELETE");
 

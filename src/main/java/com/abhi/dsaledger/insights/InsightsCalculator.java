@@ -2,6 +2,7 @@ package com.abhi.dsaledger.insights;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Comparator;
 import java.util.EnumMap;
@@ -49,6 +50,11 @@ public final class InsightsCalculator {
     }
 
     public static Report calculate(List<ProblemFacts> catalog, List<Solve> solves, LocalDate today) {
+        return calculate(catalog, solves, today, ZoneOffset.UTC);
+    }
+
+    /** {@code today} and streak days are calendar days in {@code zone}, the learner's time zone. */
+    public static Report calculate(List<ProblemFacts> catalog, List<Solve> solves, LocalDate today, ZoneId zone) {
         Map<Long, ProblemFacts> byId = new HashMap<>();
         catalog.forEach(p -> byId.put(p.id(), p));
         List<Solve> mine = solves.stream().filter(s -> byId.containsKey(s.problemId())).toList();
@@ -107,13 +113,20 @@ public final class InsightsCalculator {
             .toList();
 
         return new Report(solvedIds.size(), catalog.size(), score, byDifficulty, topics, weakest,
-            streaks(mine, today), recent, next);
+            streaks(mine, today, zone), recent, next);
     }
 
-    /** Days are UTC calendar days. The current streak survives until the end of the day after the last solve. */
     static Streaks streaks(List<Solve> solves, LocalDate today) {
+        return streaks(solves, today, ZoneOffset.UTC);
+    }
+
+    /**
+     * Days are calendar days in {@code zone}. The current streak survives until the end of the day after the last
+     * solve.
+     */
+    public static Streaks streaks(List<Solve> solves, LocalDate today, ZoneId zone) {
         TreeSet<LocalDate> days = new TreeSet<>();
-        solves.forEach(s -> days.add(s.solvedAt().atZone(ZoneOffset.UTC).toLocalDate()));
+        solves.forEach(s -> days.add(s.solvedAt().atZone(zone).toLocalDate()));
         int longest = 0;
         int run = 0;
         LocalDate prev = null;
