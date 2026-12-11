@@ -16,6 +16,14 @@ spring:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/dsaledger}
     username: ${DB_USER:dsaledger}
     password: ${DB_PASSWORD:dsaledger}
+    hikari:
+      # Virtual threads let thousands of requests run at once; only this many hold a connection. The rest wait
+      # up to connection-timeout and then get 503, instead of queueing for Hikari's default 30 s.
+      maximum-pool-size: ${DB_POOL_SIZE:10}
+      connection-timeout: ${DB_CONNECTION_TIMEOUT_MS:5000}
+      data-source-properties:
+        # Postgres cancels any statement that runs longer; the request then gets 503.
+        options: -c statement_timeout=${DB_STATEMENT_TIMEOUT:30s}
   jpa:
     open-in-view: false
     hibernate:
@@ -25,6 +33,10 @@ spring:
       hibernate.default_batch_fetch_size: 100
   flyway:
     enabled: true
+    # Its own connection, outside the pool, so migrations (index builds on a large table) have no statement timeout.
+    url: ${spring.datasource.url}
+    user: ${spring.datasource.username}
+    password: ${spring.datasource.password}
   data:
     redis:
       host: ${REDIS_HOST:localhost}

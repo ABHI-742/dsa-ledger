@@ -77,8 +77,7 @@ public class CohortController {
         long me = CurrentUser.id(jwt);
         Cohort c = cohorts.findByJoinCode(body.code().trim().toUpperCase())
             .orElseThrow(() -> ApiException.notFound("cohort"));
-        if (cohorts.addMember(c.getId(), me) > 0) {
-            }
+        cohorts.addMember(c.getId(), me); // no-op when already a member
         return view(c, me);
     }
 
@@ -86,8 +85,7 @@ public class CohortController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional
     public void leave(@PathVariable long id, @AuthenticationPrincipal Jwt jwt) {
-        if (cohorts.removeMember(id, CurrentUser.id(jwt)) > 0) {
-            }
+        cohorts.removeMember(id, CurrentUser.id(jwt));
     }
 
     @GetMapping("/{id}/leaderboard")

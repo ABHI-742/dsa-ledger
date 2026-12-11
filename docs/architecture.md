@@ -128,6 +128,7 @@ flowchart LR
 - **Slow or failure-prone work goes through the queue.** A controller enqueues a job in the same transaction as its data and returns 202; the worker runs it with retries.
 - **External systems sit behind interfaces** (`LeetCodeClient`, `EmbeddingClient`, `LlmClient`, `AgentTool`), so tests replace them and configuration picks the provider.
 - **Errors have one exit.** Code throws `ApiException` with a status. `ApiExceptionHandler` turns it, Spring MVC's own errors, validation failures and anything unexpected into RFC 9457 problem JSON with the request ID. 401 and 403 raised before a controller are written the same way by `ProblemSecurityHandlers`.
+- **Validation is declarative.** Request records carry Bean Validation constraints, and query parameters carry `@Min`, `@Max`, `@Size` or `@Pattern`; no controller checks ranges by hand. A bad body field, list entry (`[2].url`) or parameter gets 400 "Validation failed" with an `errors` list of `{field, message}`. Records trim titles and emails in their constructors, before validation runs.
 
 ---
 
@@ -690,6 +691,8 @@ Prompts, questions and answers are never put in metrics, spans or logs. There ar
 ## 9. Data model and migrations
 
 Flyway owns the schema; JPA validates against it.
+
+**Connections.** One HikariCP pool per replica (`DB_POOL_SIZE`, default 10) serves both JPA repositories and the `JdbcTemplate` code (scores, the job queue, tokens, audit, chunks), inside the same transactions. Requests run on virtual threads, so the pool is the real concurrency limit: a request waits at most `DB_CONNECTION_TIMEOUT_MS` (5 s) for a connection, and every pooled connection has a Postgres `statement_timeout` (`DB_STATEMENT_TIMEOUT`, 30 s). Either limit is answered 503 with `Retry-After`. Flyway uses its own connection without the timeout, so a long index build can finish. `open-in-view` is off, so no connection is held while a response is written.
 
 | Migration | Adds |
 |---|---|

@@ -42,6 +42,11 @@ public class AuthController {
             message = "may contain only letters, digits, '_', '.' and '-'") String username,
         @NotBlank @Size(max = 200) String password,
         @Email @Size(max = 254) String email) implements ValidPassword.Candidate {
+
+        /** The email is optional: a blank one means none, and a given one is trimmed before it is validated. */
+        public RegisterRequest {
+            email = email == null || email.isBlank() ? null : email.trim();
+        }
     }
 
     /** Sizes are capped so a login attempt cannot make the server hash megabytes. */
@@ -99,8 +104,8 @@ public class AuthController {
             throw ApiException.conflict("username already taken");
         }
         AppUser user = new AppUser(req.username(), passwordEncoder.encode(req.password()), AppUser.Role.USER);
-        if (req.email() != null && !req.email().isBlank()) {
-            user.changeEmail(req.email().trim());
+        if (req.email() != null) {
+            user.changeEmail(req.email());
         }
         try {
             user = users.saveAndFlush(user);

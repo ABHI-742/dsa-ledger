@@ -39,6 +39,11 @@ public class ProblemAdminController {
         @NotNull Problem.Difficulty difficulty,
         @Size(max = 300) @WebUrl String url,
         @NotNull @Size(min = 1, max = 10) List<@NotBlank @Size(max = 40) String> topics) {
+
+        /** Trimmed before validation, as lecture and cohort titles are. */
+        public ProblemInput {
+            title = title == null ? null : title.trim();
+        }
     }
 
     public record ImportResult(int created, int updated) {
@@ -59,7 +64,7 @@ public class ProblemAdminController {
     @PreAuthorize("hasAuthority('problems:write')")
     @Transactional
     public ImportResult importProblems(@AuthenticationPrincipal Jwt jwt,
-                                       @RequestBody @Size(min = 1, max = 1000) List<@Valid ProblemInput> input) {
+                                       @RequestBody @Size(min = 1, max = 1000) List<@NotNull @Valid ProblemInput> input) {
         long distinct = input.stream().map(ProblemInput::slug).distinct().count();
         if (distinct != input.size()) {
             throw ApiException.badRequest("duplicate slugs in import");

@@ -17,6 +17,9 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestParam;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Size;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -37,14 +40,11 @@ public class ProblemController {
     @GetMapping("/api/problems")
     @Transactional(readOnly = true)
     public PageView<ProblemView> list(@RequestParam(required = false) Problem.Difficulty difficulty,
-                                      @RequestParam(required = false) String topic,
-                                      @RequestParam(required = false) String q,
-                                      @RequestParam(defaultValue = "0") int page,
-                                      @RequestParam(defaultValue = "20") int size,
+                                      @RequestParam(required = false) @Size(max = 40) String topic,
+                                      @RequestParam(required = false) @Size(max = 100) String q,
+                                      @RequestParam(defaultValue = "0") @Min(0) int page,
+                                      @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size,
                                       @AuthenticationPrincipal Jwt jwt) {
-        if (page < 0 || size < 1 || size > 100) {
-            throw ApiException.badRequest("page must be >= 0 and size 1..100");
-        }
         Page<Problem> result = problems.findAll(filter(difficulty, topic, q),
             PageRequest.of(page, size, Sort.by("id")));
         Set<Long> mine = jwt == null ? Set.of()

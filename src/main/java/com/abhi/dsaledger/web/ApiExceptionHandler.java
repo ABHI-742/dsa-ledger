@@ -12,6 +12,8 @@ import org.slf4j.MDC;
 import com.abhi.dsaledger.auth.LoginLockedException;
 import org.springframework.context.MessageSourceResolvable;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.QueryTimeoutException;
+import org.springframework.jdbc.CannotGetJdbcConnectionException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
@@ -21,6 +23,7 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.core.AuthenticationException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.validation.FieldError;
 import org.springframework.validation.method.ParameterValidationResult;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -84,6 +87,19 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     ProblemDetail handle(DataIntegrityViolationException e) {
         log.info("Constraint violation: {}", e.getMostSpecificCause().getMessage());
         return problem(HttpStatus.CONFLICT, "the request conflicts with existing data");
+    }
+
+    /**
+     * The database is saturated or down: no pooled connection came free within {@code DB_CONNECTION_TIMEOUT}, or a
+     * statement ran past {@code DB_STATEMENT_TIMEOUT}. 503 with Retry-After tells the client to try again, where a
+     * 500 would read as a bug.
+     */
+    @ExceptionHandler({CannotCreateTransactionException.class, CannotGetJdbcConnectionException.class,
+        QueryTimeoutException.class})
+    ResponseEntity<ProblemDetail> handleDatabaseBusy(Exception e) {
+        log.warn("Database unavailable: {}", e.getMessage());
+        ProblemDetail pd = problem(HttpStatus.SERVICE_UNAVAILABLE, "the database is busy; try again shortly");
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header(HttpHeaders.RETRY_AFTER, "5").body(pd);
     }
 
     /** Violations on path variables and query parameters (method validation). */

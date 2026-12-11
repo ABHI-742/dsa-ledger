@@ -49,6 +49,15 @@ class InputSafetyIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
+    void aProblemImportRefusesANullEntry() throws Exception {
+        String body = "[" + json.writeValueAsString(problem(slug(), "https://leetcode.com/problems/two-sum/")) + ",null]";
+        JsonNode bad = body(mvc.perform(auth(post("/api/admin/problems/import"), adminToken())
+                .contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isBadRequest()));
+        assertThat(bad.get("errors").toString()).contains("\"field\":\"[1]\"").contains("must not be null");
+    }
+
+    @Test
     void aLectureRefusesScriptLinks() throws Exception {
         mvc.perform(jsonBody(auth(post("/api/admin/lectures"), adminToken()), Map.of(
                 "title", "Sneaky", "videoUrl", "data:text/html,<script>alert(1)</script>",

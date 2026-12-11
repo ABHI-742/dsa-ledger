@@ -19,6 +19,7 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
@@ -43,7 +44,7 @@ public class LectureController {
 
     public record AskRequest(
         @NotBlank @Size(max = 500) String question,
-        Long lectureId,
+        @Positive Long lectureId,
         @Min(1) @Max(10) Integer topK) {
     }
 

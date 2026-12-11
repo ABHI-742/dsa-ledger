@@ -17,6 +17,9 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Pattern;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -48,13 +51,11 @@ public class JobController {
 
     @GetMapping("/api/admin/jobs")
     @PreAuthorize("hasAuthority('jobs:read')")
-    public List<Job> list(@RequestParam(defaultValue = "DEAD") String status,
-                          @RequestParam(defaultValue = "50") int limit) {
-        String s = status.toUpperCase();
-        if (!List.of("QUEUED", "RUNNING", "DONE", "DEAD").contains(s)) {
-            throw ApiException.badRequest("status must be QUEUED, RUNNING, DONE or DEAD");
-        }
-        return queue.list(s, Math.max(1, Math.min(limit, 200)));
+    public List<Job> list(@RequestParam(defaultValue = "DEAD")
+                          @Pattern(regexp = "(?i)QUEUED|RUNNING|DONE|DEAD", message = "must be QUEUED, RUNNING, DONE or DEAD")
+                          String status,
+                          @RequestParam(defaultValue = "50") @Min(1) @Max(200) int limit) {
+        return queue.list(status.toUpperCase(), limit);
     }
 
     @GetMapping("/api/admin/jobs/stats")

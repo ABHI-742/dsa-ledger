@@ -144,7 +144,7 @@ MiniLM clearly beats the lexical embedder, most of all on paraphrased questions 
 
 ## Tests
 
-`./mvnw verify` runs 226 tests in 44 classes, in 77 s on the machine below, including starting the PostgreSQL and Redis containers. No real external API is called.
+`./mvnw verify` runs 233 tests in 46 classes, in 77 s on the machine below, including starting the PostgreSQL and Redis containers. No real external API is called.
 
 - **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); Reciprocal Rank Fusion; the hashing embedder; insights rules; extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the LeetCode circuit breaker (opens on outages, not on unknown users); which links count as safe (`javascript:`, `data:`, user info, hidden whitespace refused). The LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses, including tool calls, tool results, stop reasons and token usage; the LLM wrapper's metrics and circuit breaker; the cache encodings.
 - **Integration (Testcontainers: `pgvector/pgvector:pg16`, `redis:7-alpine`),** with the real Flyway migrations and seed:
@@ -156,6 +156,7 @@ MiniLM clearly beats the lexical embedder, most of all on paraphrased questions 
   - **Browser:** CORS for listed origins only, no credentials, `X-Token-Transport` refused; security headers on pages, API responses and errors; Swagger UI gets inline styles but never inline script; HSTS only over HTTPS; no inline script in the page.
   - **RAG:** ingest returns 202 and the lecture becomes READY through its job; the right lecture, excerpt and timestamp come back; a job for a deleted lecture dies without retries; re-indexing rebuilds stale lectures, skips ones with no stored transcript, reuses vectors for unchanged text, and a failed re-index keeps a lecture READY on its old chunks; plus the retrieval evaluation above.
   - **Assistant (against a scripted model):** the model searches and cites what it found; lecture-only answers are cached until the index version changes, answers that used the asker's data never are; bad arguments, unknown tools and out-of-scope lectures go back to the model as errors; the last turn forces an answer; the time budget stops further calls; cut-off replies are flagged and their tool calls not run; a failing model falls back to quoted passages; the index version rises in Postgres on every index change; the LLM, tool, ranking, cache and indexing metrics are exported without question text.
+  - **Validation:** bad bodies, list entries (null ones included) and query parameters all get 400 with one error per field; titles and emails are trimmed first; pooled connections carry a statement timeout, and a busy database is answered 503 with `Retry-After`.
   - Plus catalog, cohorts, admin import, insights, request IDs, health, Prometheus and OpenAPI.
 
 CI runs the same suite with `DSALEDGER_REQUIRE_MODEL=true`, so a missing model fails the build instead of skipping the MiniLM tests, and adds the evaluation table to the run summary.
@@ -193,6 +194,10 @@ All optional environment variables:
 
 | Variable | Default | Effect |
 |---|---|---|
+| **Database** | | |
+| `DB_URL`, `DB_USER`, `DB_PASSWORD` | local `dsaledger` database | PostgreSQL with pgvector; Flyway migrates it at startup |
+| `DB_POOL_SIZE`, `DB_CONNECTION_TIMEOUT_MS` | `10`, `5000` | Connections per replica, and how long a request waits for one before it gets 503 |
+| `DB_STATEMENT_TIMEOUT` | `30s` | Postgres cancels longer statements (the request gets 503); migrations run without it |
 | **Lectures and AI** | | |
 | `EMBEDDING_PROVIDER` | `onnx` | `onnx` = local MiniLM; `hashing` = model-free lexical embedder; `openai` = any OpenAI-compatible `/embeddings` that accepts `dimensions: 384` |
 | `RAG_RETRIEVAL` | `hybrid` | `hybrid`, `vector` or `text` |
