@@ -14,6 +14,7 @@ import com.abhi.dsaledger.ai.Chat;
 import com.abhi.dsaledger.ai.EmbeddingClient;
 import com.abhi.dsaledger.ai.HashingEmbeddingClient;
 import com.abhi.dsaledger.ai.LlmClient;
+import com.abhi.dsaledger.ai.Reranker;
 import com.abhi.dsaledger.config.DsaLedgerProperties;
 import com.abhi.dsaledger.jobs.JobQueue;
 import com.abhi.dsaledger.rag.HybridRetriever.Hit;
@@ -41,10 +42,12 @@ public class LectureService {
 
     /**
      * One retrieved passage. {@code vectorRank} and {@code textRank} are its places in the two searches (null
-     * where a search did not find it), so a client can see why it ranked where it did.
+     * where a search did not find it), so a client can see why it ranked where it did; {@code rerankScore} is
+     * the cross-encoder's logit, when a reranker ordered the passages.
      */
     public record Source(int n, long lectureId, String title, int startSeconds, String timestamp, String link,
-                         double score, Double similarity, Integer vectorRank, Integer textRank, String excerpt) {
+                         double score, Double similarity, Integer vectorRank, Integer textRank, Double rerankScore,
+                         String excerpt) {
     }
 
     /** One tool the assistant ran: what it asked for, whether it worked, and how long it took. */
@@ -58,20 +61,35 @@ public class LectureService {
      * @param fallback  why the answer is quoted although an LLM is configured: llm_error, time_budget or
      *                  truncated (the model ran out of tokens in the middle of a tool call); null otherwise
      * @param truncated the model hit its output limit, so the answer may stop mid-sentence
+     * @param confidence how likely the best passage is to answer the question ({@link Confidence})
+     * @param citations  whether the answer's [S#] citations exist (generated, agent and extractive answers)
+     * @param groundedness how much of a generated answer the passages support (generated and agent answers)
      */
     public record Answer(String answer, String mode, String retrieval, String provider, List<Source> sources,
-                         List<ToolStep> toolCalls, boolean cached, String fallback, boolean truncated) {
+                         List<ToolStep> toolCalls, boolean cached, String fallback, boolean truncated,
+                         Confidence confidence, Citations citations, Groundedness.Result groundedness) {
         public Answer(String answer, String mode, String retrieval, String provider, List<Source> sources) {
             this(answer, mode, retrieval, provider, sources, List.of(), false, null, false);
         }
 
+        public Answer(String answer, String mode, String retrieval, String provider, List<Source> sources,
+                      List<ToolStep> toolCalls, boolean cached, String fallback, boolean truncated) {
+            this(answer, mode, retrieval, provider, sources, toolCalls, cached, fallback, truncated, null, null, null);
+        }
+
         Answer asCached() {
-            return new Answer(answer, mode, retrieval, provider, sources, toolCalls, true, fallback, truncated);
+            return new Answer(answer, mode, retrieval, provider, sources, toolCalls, true, fallback, truncated,
+                confidence, citations, groundedness);
         }
 
         public Answer withToolCalls(List<ToolStep> steps) {
             return new Answer(answer, mode, retrieval, provider, sources, List.copyOf(steps), cached, fallback,
-                truncated);
+                truncated, confidence, citations, groundedness);
+        }
+
+        Answer withChecks(Confidence confidence, Citations citations, Groundedness.Result groundedness) {
+            return new Answer(answer, mode, retrieval, provider, sources, toolCalls, cached, fallback, truncated,
+                confidence, citations, groundedness);
         }
 
         /** Only complete answers that the model (or the extractive path, by design) produced may be cached. */
@@ -85,8 +103,27 @@ public class LectureService {
     }
 
     static final int COLUMN_DIMENSIONS = 384;
-    /** Part of every answer-cache key: bump it when SYSTEM_PROMPT or the prompt layout changes. */
-    static final String PROMPT_VERSION = "1";
+    /**
+     * Part of every answer-cache key: bump it when SYSTEM_PROMPT, the prompt layout or the shape of a cached
+     * answer changes. 2: answers carry confidence, citations and groundedness.
+     */
+    static final String PROMPT_VERSION = "2";
+
+    /**
+     * A claim is supported when this share of its content words appears in the passages, and its best passage
+     * match reaches this embedding similarity. Set on the labelled answers in AnswerFaithfulnessEvalTest:
+     * coverage carries the decision (invented claims reached at most 0.44 there, faithful ones at least 0.75);
+     * similarity only rules out claims on another subject, since faithful paraphrases scored as low as 0.40.
+     */
+    public static final double GROUNDED_COVERAGE = 0.6;
+    public static final double GROUNDED_SIMILARITY = 0.35;
+    /** An answer with less of its claims supported is counted as dsaledger.rag.ungrounded_answers. */
+    public static final double GROUNDED_FLAG_BELOW = 0.5;
+
+    /** The groundedness judge with the application's thresholds (see AnswerFaithfulnessEvalTest). */
+    public static Groundedness groundedness(EmbeddingClient embeddings) {
+        return new Groundedness(embeddings, GROUNDED_SIMILARITY, GROUNDED_COVERAGE);
+    }
     private static final String SYSTEM_PROMPT = """
         You answer questions about data-structures-and-algorithms lectures.
         Use only the numbered transcript excerpts you are given. Cite them inline as [S1], [S2].
@@ -108,10 +145,12 @@ public class LectureService {
     private final int maxAttempts;
     private final RagCache cache;
     private final ObservationRegistry observations;
+    private final double minConfidence;
+    private final Groundedness groundedness;
 
     public LectureService(LectureRepository lectures, ChunkStore chunks, EmbeddingClient embeddings, LlmClient llm,
-                          DsaLedgerProperties props, MeterRegistry meters, TransactionTemplate tx, JobQueue jobs,
-                          RagCache cache, ObservationRegistry observations) {
+                          Reranker reranker, DsaLedgerProperties props, MeterRegistry meters, TransactionTemplate tx,
+                          JobQueue jobs, RagCache cache, ObservationRegistry observations) {
         if (embeddings.dimensions() != COLUMN_DIMENSIONS) {
             throw new IllegalStateException("embedding dimensions must be " + COLUMN_DIMENSIONS
                 + " to match lecture_chunk.embedding, got " + embeddings.dimensions());
@@ -119,7 +158,7 @@ public class LectureService {
         this.lectures = lectures;
         this.chunks = chunks;
         this.embeddings = embeddings;
-        this.retriever = new HybridRetriever(chunks, embeddings);
+        this.retriever = new HybridRetriever(chunks, embeddings, reranker, props.rag().rerankCandidates());
         this.llm = llm;
         this.chunker = new TranscriptChunker(props.rag().chunkTargetChars(), props.rag().chunkOverlapChars());
         this.meters = meters;
@@ -130,6 +169,8 @@ public class LectureService {
         this.maxAttempts = props.jobs().maxAttempts();
         this.cache = cache;
         this.observations = observations;
+        this.minConfidence = props.rag().minConfidence();
+        this.groundedness = props.rag().groundedness() ? groundedness(embeddings) : null;
     }
 
     public record Submitted(long lectureId, long jobId, String status) {
@@ -272,7 +313,8 @@ public class LectureService {
         int k = checkQuestion(question, lectureId, topK);
         Timer.Sample sample = Timer.start(meters);
         Optional<String> key = cache.answerKey("oneshot", PROMPT_VERSION, normalisedQuestion(question),
-            String.valueOf(lectureId), String.valueOf(k), retrievalMode(), embeddings.name(), llm.name());
+            String.valueOf(lectureId), String.valueOf(k), retrievalMode(), embeddings.name(), llm.name(),
+            retriever.reranker().name(), String.valueOf(minConfidence));
         Optional<Answer> hit = key.flatMap(cache::findAnswer);
         if (hit.isPresent()) {
             sample.stop(meters.timer("dsaledger.rag.ask", "mode", hit.get().mode(), "cached", "true"));
@@ -282,10 +324,15 @@ public class LectureService {
         Answer answer;
         if (sources.isEmpty()) {
             answer = new Answer(NO_MATCH, "empty", retrievalMode(), llm.name(), List.of());
+        } else if (Confidence.ofSources(sources).belowThreshold(minConfidence)) {
+            // The reranker judged even the best passage irrelevant: say so instead of asking the LLM to try.
+            meters.counter("dsaledger.rag.refusals").increment();
+            answer = check(new Answer(NOT_COVERED, "not_covered", retrievalMode(), llm.name(), sources));
         } else if (llm.enabled()) {
-            answer = generate(question, sources);
+            answer = check(generate(question, sources));
         } else {
-            answer = new Answer(extractive(question, sources), "extractive", retrievalMode(), llm.name(), sources);
+            answer = check(new Answer(extractive(question, sources), "extractive", retrievalMode(), llm.name(),
+                sources));
         }
         if (answer.cacheable()) {
             key.ifPresent(kk -> cache.storeAnswer(kk, answer));
@@ -295,6 +342,43 @@ public class LectureService {
     }
 
     static final String NO_MATCH = "No indexed lecture passage matches this question.";
+    static final String NOT_COVERED = "The lectures do not seem to cover this: the closest passages found are listed, "
+        + "but none of them looks like an answer.";
+
+    /**
+     * Adds the answer checks: confidence always; citations for answers that cite; groundedness for answers a
+     * model wrote. Each is also recorded: dsaledger.rag.confidence{basis}, dsaledger.rag.citations{outcome},
+     * dsaledger.rag.groundedness and dsaledger.rag.ungrounded_answers.
+     */
+    public Answer check(Answer answer) {
+        Confidence confidence = Confidence.ofSources(answer.sources());
+        if (confidence.score() != null) {
+            meters.summary("dsaledger.rag.confidence", "basis", confidence.basis()).record(confidence.score());
+        }
+        boolean written = "generated".equals(answer.mode()) || "agent".equals(answer.mode());
+        Citations citations = null;
+        if (written || "extractive".equals(answer.mode())) {
+            citations = Citations.check(answer.answer(), answer.sources());
+            meters.counter("dsaledger.rag.citations", "outcome", citations.outcome()).increment();
+        }
+        Groundedness.Result grounded = null;
+        if (written && groundedness != null && !answer.sources().isEmpty()) {
+            try {
+                grounded = groundedness.score(answer.answer(),
+                    answer.sources().stream().map(Source::excerpt).toList());
+            } catch (RuntimeException e) {
+                // A judge that fails must not fail the answer it judges.
+                log.warn("Groundedness check failed: {}", e.toString());
+            }
+            if (grounded != null && grounded.score() != null) {
+                meters.summary("dsaledger.rag.groundedness").record(grounded.score());
+                if (grounded.score() < GROUNDED_FLAG_BELOW) {
+                    meters.counter("dsaledger.rag.ungrounded_answers").increment();
+                }
+            }
+        }
+        return answer.withChecks(confidence, citations, grounded);
+    }
 
     private Answer generate(String question, List<Source> sources) {
         Chat.Reply reply;
@@ -326,8 +410,8 @@ public class LectureService {
         log.warn("Answering extractively ({}): {}", reason, detail);
         meters.counter("dsaledger.rag.llm_fallbacks", "reason", reason).increment();
         String text = sources.isEmpty() ? NO_MATCH : extractive(question, sources);
-        return new Answer(text, sources.isEmpty() ? "empty" : "extractive", retrievalMode(), llm.name(), sources,
-            List.of(), false, reason, false);
+        return check(new Answer(text, sources.isEmpty() ? "empty" : "extractive", retrievalMode(), llm.name(),
+            sources, List.of(), false, reason, false));
     }
 
     /** Validates a question and returns the k to use. */
@@ -362,7 +446,8 @@ public class LectureService {
                     sources.add(new Source(i + 1, c.lectureId(), c.title(), c.startSeconds(),
                         TranscriptParser.formatTimestamp(c.startSeconds()), link(c.videoUrl(), c.startSeconds()),
                         round(h.score(), 4), h.similarity() == null ? null : round(h.similarity(), 3),
-                        h.vectorRank(), h.textRank(), c.content()));
+                        h.vectorRank(), h.textRank(), h.rerankScore() == null ? null : round(h.rerankScore(), 3),
+                        c.content()));
                 }
                 return sources;
             });
@@ -394,6 +479,10 @@ public class LectureService {
 
     public String embeddingModel() {
         return embeddings.name();
+    }
+
+    public String rerankerName() {
+        return retriever.reranker().name();
     }
 
     private static double round(double v, int places) {

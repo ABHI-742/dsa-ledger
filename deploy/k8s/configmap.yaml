@@ -6,6 +6,7 @@ data:
   DB_URL: jdbc:postgresql://postgres.example.internal:5432/dsaledger?sslmode=require
   REDIS_HOST: redis.example.internal
   EMBEDDING_PROVIDER: onnx
+  RAG_RERANKER: onnx
   # Leave headroom: each pod runs ONNX inference on job workers as well as serving requests.
   EMBEDDING_THREADS: "2"
   JOBS_CONCURRENCY: "4"

@@ -51,14 +51,15 @@ spec:
             - secretRef:
                 name: dsa-ledger
           env:
+            # 60% for the heap: the two ONNX models (embedder and reranker) and their buffers live outside it.
             - name: JAVA_TOOL_OPTIONS
-              value: -XX:MaxRAMPercentage=75 -Djava.io.tmpdir=/tmp
+              value: -XX:MaxRAMPercentage=60 -Djava.io.tmpdir=/tmp
           resources:
             requests:
               cpu: 500m
-              memory: 768Mi
+              memory: 1Gi
             limits:
-              memory: 1Gi # no CPU limit: throttling hurts latency more than it protects neighbours
+              memory: 1536Mi # no CPU limit: throttling hurts latency more than it protects neighbours
           startupProbe:
             httpGet: { path: /actuator/health/liveness, port: http }
             periodSeconds: 5

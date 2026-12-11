@@ -59,7 +59,16 @@ public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag r
     public record LeetCode(String baseUrl, int recentLimit, boolean syncEnabled, Duration syncInterval) {
     }
 
-    public record Rag(int chunkTargetChars, int chunkOverlapChars, int topK, String retrieval) {
+    /**
+     * Retrieval and answering. {@code reranker} is onnx (a local cross-encoder in {@code rerankerModelDir}) or
+     * none; it reorders the best {@code rerankCandidates} passages. Below {@code minConfidence} (the reranker's
+     * relevance probability for the best passage; 0 turns this off) the question is answered as not covered
+     * without calling the LLM. {@code groundedness} scores how much of each generated answer the passages support.
+     */
+    public record Rag(int chunkTargetChars, int chunkOverlapChars, int topK, String retrieval,
+                      @DefaultValue("none") String reranker, String rerankerModelDir,
+                      @DefaultValue("20") int rerankCandidates, @DefaultValue("512") int rerankerMaxTokens,
+                      @DefaultValue("0") double minConfidence, @DefaultValue("true") boolean groundedness) {
     }
 
     public record Embedding(String provider, int dimensions, String baseUrl, String apiKey, String model,

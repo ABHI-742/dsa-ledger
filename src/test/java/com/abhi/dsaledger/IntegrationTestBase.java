@@ -83,6 +83,7 @@ public abstract class IntegrationTestBase {
         r.add("dsaledger.admin.password", () -> ADMIN_PASSWORD);
         // The general suite uses the model-free embedder; tests that need MiniLM opt in on their own.
         r.add("dsaledger.embedding.provider", () -> "hashing");
+        r.add("dsaledger.rag.reranker", () -> "none");
         // No background poller: each Spring test context has its own worker, and several contexts share this
         // database, so a poller in one could take another's jobs. Tests run their jobs with awaitJob instead.
         r.add("dsaledger.jobs.enabled", () -> "false");

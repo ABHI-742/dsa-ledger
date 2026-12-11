@@ -46,5 +46,24 @@
     {"q": "what happens when the table fills up", "lecture": "hashing.srt", "expect": "load factor", "kind": "paraphrase"},
     {"q": "how do I build a cache that evicts the entry nobody used for longest", "lecture": "hashing.srt", "expect": "least recently used", "kind": "paraphrase"},
     {"q": "find two numbers in an unsorted array that add up to the target, in one pass", "lecture": "hashing.srt", "expect": "target minus that number", "kind": "paraphrase"}
+  ],
+  "_unanswerable": "Questions no sample lecture covers: they calibrate the confidence score and the refusal threshold.",
+  "unanswerable": [
+    {"q": "How does a segment tree answer range sum queries?"},
+    {"q": "What is path compression in union-find?"},
+    {"q": "How does a red-black tree rebalance after an insertion?"},
+    {"q": "How does the KMP algorithm build its failure table?"},
+    {"q": "How should I choose a pivot in quicksort?"},
+    {"q": "How can XOR find the one number that appears once when every other number appears twice?"},
+    {"q": "Why do databases use B-trees for their indexes?"},
+    {"q": "How does Dijkstra's algorithm find shortest paths in a weighted graph?"},
+    {"q": "How does merge sort combine two sorted halves?"},
+    {"q": "What is a bloom filter and why can it give false positives?"},
+    {"q": "How does an AVL tree keep itself balanced?"},
+    {"q": "How does Kruskal's algorithm build a minimum spanning tree?"},
+    {"q": "How does a suffix array speed up substring search?"},
+    {"q": "How does reservoir sampling pick k items from a stream of unknown length?"},
+    {"q": "How do skip lists get logarithmic search time?"},
+    {"q": "What is the amortized cost of operations on a splay tree?"}
   ]
 }

@@ -12,11 +12,11 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      # The MiniLM model (90 MB) is cached by its pinned hash; the script re-verifies it either way.
+      # The embedder and reranker models (90 MB each) are cached by their pinned hashes; the script re-verifies them.
       - uses: actions/cache@v4
         with:
           path: ~/.cache/dsa-ledger/models
-          key: minilm-6fd5d72fe458-be50c3628f2b
+          key: models-6fd5d72fe458-be50c3628f2b-5d3e70fd0c9f-d241a60d5e8f
       - run: bash scripts/fetch-model.sh
       # Unit tests plus integration tests against PostgreSQL + pgvector and Redis (Testcontainers uses the
       # runner's Docker). REQUIRE_MODEL turns the "model missing" skip into a failure, so CI always runs the
@@ -24,9 +24,9 @@ jobs:
       - run: chmod +x mvnw && ./mvnw -B verify
         env:
           DSALEDGER_REQUIRE_MODEL: 'true'
-      - name: Retrieval evaluation
+      - name: Retrieval and faithfulness evaluation
         if: success()
-        run: cat target/rag-eval.md >> "$GITHUB_STEP_SUMMARY"
+        run: cat target/rag-eval.md target/rag-faithfulness.md >> "$GITHUB_STEP_SUMMARY"
       - name: Report failures
         if: failure()
         run: |

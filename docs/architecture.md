@@ -578,21 +578,28 @@ flowchart TB
     M{"LLM with tools<br/>and agent enabled?"}
     AG["Agent loop, see below"]
     S1["Search"]
+    C{"Reranker confidence below<br/>RAG_MIN_CONFIDENCE?<br/>off by default"}
+    NC["Not covered:<br/>passages listed, no LLM call"]
     L{"LLM configured?"}
     G["One LLM call:<br/>answer citing S1, S2"]
     X["Quote the 3 sentences<br/>closest to the question"]
-    OUT["Answer: mode, sources with timestamp,<br/>deep link and rank in each search,<br/>toolCalls, cached, fallback, truncated"]
+    CHK["Checks: confidence,<br/>citations, groundedness"]
+    OUT["Answer: mode, sources with timestamp,<br/>deep link, rank in each search and<br/>rerank score, the checks, toolCalls,<br/>cached, fallback, truncated"]
     Q --> AC
     AC -->|yes| OUT
     AC -->|no| M
     M -->|yes| AG
     M -->|no| S1
-    S1 --> L
+    S1 --> C
+    C -->|yes| NC
+    C -->|no| L
     L -->|yes| G
     L -->|"no, or it fails"| X
-    AG --> OUT
-    G --> OUT
-    X --> OUT
+    AG --> CHK
+    G --> CHK
+    X --> CHK
+    NC --> CHK
+    CHK --> OUT
 
     subgraph Search["Search: hybrid, the default"]
         direction LR
@@ -600,17 +607,24 @@ flowchart TB
         V["Vector top 20 or more<br/>pgvector HNSW, cosine"]
         FT["Full-text top 20 or more<br/>OR-ed lexemes, ts_rank by length"]
         F["Reciprocal Rank Fusion<br/>sum of 1/(60 + rank)"]
+        R["Cross-encoder rerank<br/>best 20, question and<br/>passage read together"]
         K["top k, default 4"]
         QE --> V
         V --> F
         FT --> F
-        F --> K
+        F --> R
+        R --> K
     end
 ```
 
 - **Why both searches.** Vectors find paraphrases ("a function that calls itself" for recursion); full text finds exact identifiers ("LRU", "heapify") a small embedding model can blur. RRF merges them by rank, so their unrelated score scales never meet, and a passage both searches found beats one that topped only one list. `RAG_RETRIEVAL` can switch to `vector` or `text`.
 - **Full text** turns the question into lexemes and ORs them (`plainto_tsquery` would require every word in one chunk), then ranks with `ts_rank` normalised by length, so long chunks do not win for being long.
 - **Deep links** add `t=<seconds>s` for YouTube and `#t=<seconds>` otherwise, and pass `WebUrls.isSafe` first.
+- **Reranking** is a second stage: the two searches compare precomputed vectors and index entries, which is cheap but reads the question and passage apart. The cross-encoder (`OnnxCrossEncoder`, ms-marco-MiniLM-L6-v2) reads each pair together, so it can tell which of 20 similar passages actually answers. Its scores are reported per source, and `RAG_RERANKER=none` turns the stage off.
+- **Confidence** (`Confidence`): with the reranker, the sigmoid of its best logit, the model's own relevance probability, with a level (high at 0.5 or more, low below 0.05); without it, the best cosine similarity, reported without a level because its scale depends on the embedder. Only the reranker's probability can trigger the not-covered answer, and only when `RAG_MIN_CONFIDENCE` is above 0.
+- **Citations** (`Citations`) lists the `[S#]` an answer cites and flags any number that was never given to the model.
+- **Groundedness** (`Groundedness`) splits an answer a model wrote into sentences and checks each against the passages' sentences and neighbouring pairs: supported when at least 60% of its content words appear in the passages and its embedding similarity reaches 0.35. It catches invented facts; a sentence that reuses the passage's words to say the opposite passes, since telling that apart needs an entailment model. A failing check never fails the answer.
+- **Evaluated** by `RetrievalEvalIntegrationTest` (Hit@k, MRR, P@3, R@3, nDCG@5, confidence AUROC, refusal trade-off) and `AnswerFaithfulnessEvalTest` (groundedness on faithful, invented and contradicting answers); results are in the README.
 
 ### The assistant (`agent` package)
 
@@ -681,7 +695,7 @@ Answers built with a personal tool, fallback answers and cut-off answers are nev
 | LLM | `dsaledger.llm.chat{provider, tools, stop_reason, error}` timer; `dsaledger.llm.tokens{provider, type}` (input, output, cache_read); `resilience4j_*{name="llm"}` (opens at 50% failures over 20 calls, for 60 s) |
 | Assistant | `dsaledger.agent.tool{tool, outcome}` (ok, invalid, unknown, error, limit); `dsaledger.agent.steps`, `.tool_calls`, `.limit_reached`, `.budget_exhausted` |
 | Retrieval | `dsaledger.rag.retrieve{mode}`; `dsaledger.rag.retrievals{mode, outcome}`; `dsaledger.rag.top_similarity{mode}`; `dsaledger.rag.agreement` (share of hits both searches found) |
-| Answers | `dsaledger.rag.ask{mode, cached}`; `dsaledger.rag.llm_fallbacks{reason}`; `dsaledger.rag.truncated_answers`; `dsaledger.rag.cache{cache, result}` |
+| Answers | `dsaledger.rag.ask{mode, cached}`; `dsaledger.rag.llm_fallbacks{reason}`; `dsaledger.rag.truncated_answers`; `dsaledger.rag.cache{cache, result}`; `dsaledger.rag.confidence{basis}`; `dsaledger.rag.refusals`; `dsaledger.rag.citations{outcome}` (ok, unknown_source, none); `dsaledger.rag.groundedness`; `dsaledger.rag.ungrounded_answers` (below 0.5) |
 | Indexing | `dsaledger.rag.index.stage{stage}` (parse, chunk, embed, store); `dsaledger.rag.chunks_ingested`, `.chunks_reused`, `.chunks_per_lecture` |
 
 Prompts, questions and answers are never put in metrics, spans or logs. There are no alert rules yet (see the README's Limitations).

@@ -20,7 +20,7 @@ ADMIN_PASSWORD=pick-a-long-passphrase-here bash scripts/e2e.sh   # optional: dem
 
 - Web page: http://localhost:8080. API docs: http://localhost:8080/swagger-ui.html. Traces: http://localhost:16686. Emails the app sends (verification and reset links): http://localhost:8025.
 - Compose creates an admin from `ADMIN_USERNAME` (default `admin`) and `ADMIN_PASSWORD`. The password must pass the password policy or the app will not start, and the admin has to choose a new one at first login. The e2e script does that change for you (to `ADMIN_PASSWORD` + `-rotated`, or `ADMIN_NEW_PASSWORD`).
-- The image build downloads the MiniLM model (90 MB) and checks its SHA-256. To run outside Docker: `bash scripts/fetch-model.sh`, `docker compose up -d postgres redis`, then `./mvnw spring-boot:run`.
+- The image build downloads the MiniLM embedder and the MiniLM cross-encoder reranker (90 MB each) and checks their SHA-256. To run outside Docker: `bash scripts/fetch-model.sh`, `docker compose up -d postgres redis`, then `./mvnw spring-boot:run`.
 - To try the assistant with a real model: `LLM_PROVIDER=anthropic LLM_MODEL=claude-haiku-5-5 LLM_API_KEY=... docker compose up -d`. This sends questions and transcript passages to the provider; see [Limitations](#limitations).
 
 ### Adding a lecture
@@ -57,14 +57,20 @@ PostgreSQL with pgvector and Redis are expected as managed services. Create the 
 - **Abuse protection.** Rate limits per IP on credential endpoints, per user on questions and every other write, tighter route limits on costly endpoints such as import, ingest and sync, and a per-IP limit on rejected access tokens that cuts a client off before its tokens are even checked (429 with `Retry-After`). `X-Forwarded-For` is honored only from trusted proxies. Request bodies are capped at 1 MB (8 MB for admin uploads). Links must be `http(s)`, checked on input, in the database and in the page.
 - **Browser security.** A strict Content-Security-Policy (no inline script), HSTS on HTTPS, `Referrer-Policy: no-referrer`, a Permissions-Policy, same-origin opener and resource policies. The web page keeps the refresh token in an httpOnly cookie and the access token in memory only. CORS is off unless `CORS_ALLOWED_ORIGINS` lists a frontend's origin, and never with credentials.
 - **Idempotency keys.** Any authenticated POST accepts `Idempotency-Key`; a retried request gets the first response back instead of creating a second cohort or lecture.
-- **Ops.** Liveness and readiness probes; Prometheus metrics for HTTP, jobs, sync, auth, rate limits, leaderboard fallbacks, circuit breakers, LLM calls and tokens, tool calls, retrieval quality, caches and indexing; OpenTelemetry traces over OTLP (Jaeger in Compose); request IDs in headers, logs and error bodies; RFC 9457 problem-detail errors; Kubernetes manifests; k6 load-test scripts.
+- **Ops.** Liveness and readiness probes; Prometheus metrics for HTTP, jobs, sync, auth, rate limits, leaderboard fallbacks, circuit breakers, LLM calls and tokens, tool calls, retrieval quality, answer confidence, citations and groundedness, caches and indexing; OpenTelemetry traces over OTLP (Jaeger in Compose); request IDs in headers, logs and error bodies; RFC 9457 problem-detail errors; Kubernetes manifests; k6 load-test scripts.
 - **Web page.** A dependency-free HTML/JS page at `/` covers the features above. OpenAPI docs are at `/swagger-ui.html`.
 
 ## Lecture Q&A and the assistant
 
 **Indexing.** Moderators and admins add a lecture from a WebVTT, SRT or plain-text transcript; the call returns 202 and a background job indexes it. Transcripts are parsed into timed cues and cut into chunks of about 600 characters, preferably at sentence ends, each repeating the last 120 characters of the one before. Chunks are embedded with all-MiniLM-L6-v2 running in the JVM on ONNX Runtime and stored in pgvector (HNSW) and a Postgres full-text index. Re-indexing embeds only chunks whose text is new to the current model; the rest reuse their stored vectors.
 
-**Searching.** A question runs a vector search and a full-text search and merges the rankings with Reciprocal Rank Fusion. Vectors find paraphrases, full text finds exact terms like "LRU" or "heapify", and a passage both searches found ranks highest. Every source carries its timestamp, a deep link to that moment (`&t=75s` for YouTube) and its rank in each search.
+**Searching.** A question runs a vector search and a full-text search and merges the rankings with Reciprocal Rank Fusion. Vectors find paraphrases, full text finds exact terms like "LRU" or "heapify", and a passage both searches found ranks highest. A cross-encoder (ms-marco-MiniLM-L6-v2, local) then reads the question together with each of the best 20 candidates and reorders them by its relevance score; this second stage lifts Hit@1 from 0.82 to 0.88 on the evaluation below, for about 140 ms per question on CPU. Every source carries its timestamp, a deep link to that moment (`&t=75s` for YouTube), its rank in each search and its reranker score.
+
+**Checking the answer.** Every answer carries three checks, also exported as metrics:
+
+- `confidence`: how likely the best passage is to answer the question. With the reranker this is its own relevance probability, with a level (high, medium, low); without it, the best cosine similarity. With `RAG_MIN_CONFIDENCE` set, a question below it is answered as not covered (`mode: not_covered`, with the passages found) instead of being sent to the LLM. This is off by default, because the reranker also gives near-zero scores to some vague questions that a lecture does answer (see the evaluation).
+- `citations`: which `[S#]` the answer cites, and any it cites that it was never given.
+- `groundedness` (answers a model wrote): the share of the answer's sentences that the passages support, and the ones they do not. A sentence counts as supported when most of its content words, names and numbers included, appear in the passages and it is close in meaning to a passage sentence. This catches invented facts; it does not catch a sentence that reuses the passage's words to say the opposite, which needs an entailment model.
 
 **Answering.** Which path a question takes depends on configuration:
 
@@ -115,8 +121,8 @@ flowchart LR
 - **One deployable, many replicas.** The original splits the API, the sync and the AI into three services. Here they are packages in one service: one schema, one transaction manager. The job queue, ShedLock, Redis and stateless JWTs let it scale horizontally. The seams (`LeetCodeClient`, `EmbeddingClient`, `LlmClient`, `AgentTool`, `JobHandler`) would let a part move out later.
 - **The job queue lives in Postgres, not a broker.** `SKIP LOCKED` gives a correct multi-consumer queue on the database the app already has, and a job is enqueued atomically with its data: a lecture and its indexing job are committed together or not at all, which a separate broker cannot promise without an outbox table. Retries use exponential backoff with equal jitter (base 5 s, cap 10 min), so jobs that failed together do not retry in lockstep. After 5 attempts a job is DEAD, and staff can list and requeue it. A partial unique index on `dedupe_key` (pending jobs only) means repeated "sync now" clicks queue one job. Only the current lease holder can finish a job, so a worker presumed dead cannot overwrite the result of the one that took over. The cost: each replica runs one indexed query every 0.5 s.
 - **Redis is an index and a cache, Postgres is the truth.** The leaderboard score packs points and recency into one number, `points × 10^10 + (10^10 − 1 − lastSolvedEpochSeconds)`: more points rank first and, among equals, whoever got there earlier. If Redis loses data or a post-commit write fails, the reconciler rebuilds the set atomically (temp key, then `RENAME`). The answer cache is keyed by a version that lives in Postgres, for the same reason.
-- **Hybrid retrieval, measured.** The labelled evaluation below shows what each part contributes on this corpus, including where it does not help.
-- **Local embedding model.** all-MiniLM-L6-v2 (Apache-2.0, 22 M parameters, 384 dimensions) runs in the JVM on ONNX Runtime, with a WordPiece tokenizer written in Java and checked against reference token ids. No Python sidecar and no per-query API cost. The model files are pinned by SHA-256 and baked into the Docker image.
+- **Hybrid retrieval and reranking, measured.** The labelled evaluation below shows what each part contributes on this corpus, including where it does not help, and what the confidence score can and cannot tell apart.
+- **Local models.** all-MiniLM-L6-v2 (Apache-2.0, 22 M parameters, 384 dimensions) embeds, and ms-marco-MiniLM-L6-v2 (Apache-2.0) reranks, both in the JVM on ONNX Runtime with a WordPiece tokenizer written in Java: token ids match the reference tokenizer, and the reranker reproduces the scores its model card publishes. No Python sidecar and no per-query API cost. The model files are pinned by SHA-256 and baked into the Docker image.
 - **Assistant tools are read-only and run as the asker.** The model chooses what to look up, but every tool is a query scoped to the asking user. A transcript that tries to instruct the model (prompt injection) can change wording, not take actions or reach another user's data. Tool arguments are validated like any untrusted input, and the loop is bounded in turns, tool calls and time.
 - **An LLM is optional and never on the critical path.** Every LLM call goes through one wrapper with a timer, token counters and a circuit breaker. When the call fails, runs too long or is cut off, the answer falls back to quoting passages instead of failing.
 - **Refresh token rotation with reuse detection.** Refresh tokens are 256 random bits, stored only as a SHA-256 hash, single use, grouped in one family per login. A token that was already used means a copy exists, so the whole family is revoked. Rotation locks the token row, so two concurrent refreshes with one token cannot both succeed. The absolute session limit is never extended by refreshing.
@@ -128,25 +134,40 @@ flowchart LR
 
 ## Retrieval evaluation
 
-`RetrievalEvalIntegrationTest` indexes six lecture transcripts from `samples/` and asks 33 labelled questions: 17 lexical (they share words with the passage) and 16 paraphrased (they do not, for example "a function that calls itself on smaller inputs" for recursion). A hit is a chunk from the right lecture covering the labelled time. The test writes `target/rag-eval.md` and fails if quality drops below set floors.
+`RetrievalEvalIntegrationTest` indexes six lecture transcripts from `samples/` and asks 33 labelled questions: 17 lexical (they share words with the passage) and 16 paraphrased (they do not, for example "a function that calls itself on smaller inputs" for recursion). A chunk is relevant if it comes from the right lecture and contains the labelled phrase. 16 more questions are about topics no lecture covers (segment trees, union-find, Dijkstra...), to test the confidence score. The test writes `target/rag-eval.md` and fails if quality drops below set floors.
 
-Measured on 2026-12-04 on the machine described under [End-to-end run](#end-to-end-run):
+Measured on 2026-12-11 on the machine described under [End-to-end run](#end-to-end-run), over the top 5:
 
-| Embedder / mode | Hit@1 | Hit@3 | MRR@5 | Hit@3 lexical | Hit@3 paraphrase |
-|---|---|---|---|---|---|
-| full text only | 0.82 | 0.94 | 0.88 | 1.00 | 0.88 |
-| hashing, vector | 0.58 | 0.82 | 0.70 | 0.94 | 0.69 |
-| hashing, hybrid | 0.76 | 0.88 | 0.84 | 1.00 | 0.75 |
-| MiniLM, vector | 0.73 | 0.91 | 0.82 | 1.00 | 0.81 |
-| **MiniLM, hybrid (default)** | **0.82** | **0.94** | **0.88** | **1.00** | **0.88** |
+| Embedder / mode | Hit@1 | Hit@3 | MRR@5 | P@3 | R@3 | nDCG@5 | Hit@3 paraphrase | Confidence AUROC |
+|---|---|---|---|---|---|---|---|---|
+| full text only | 0.82 | 0.94 | 0.88 | 0.33 | 0.94 | 0.90 | 0.88 | n/a |
+| hashing, vector | 0.58 | 0.82 | 0.70 | 0.29 | 0.82 | 0.74 | 0.69 | 0.71 |
+| hashing, hybrid | 0.76 | 0.88 | 0.84 | 0.31 | 0.88 | 0.87 | 0.75 | 0.70 |
+| MiniLM, vector | 0.73 | 0.91 | 0.82 | 0.32 | 0.91 | 0.85 | 0.81 | 0.72 |
+| MiniLM, hybrid | 0.82 | 0.94 | 0.88 | 0.33 | 0.94 | 0.90 | 0.88 | 0.72 |
+| **MiniLM, hybrid + rerank (default)** | **0.88** | **0.94** | **0.91** | **0.33** | **0.94** | **0.93** | **0.88** | **0.85** |
 
-MiniLM clearly beats the lexical embedder, most of all on paraphrased questions (0.81 against 0.69 Hit@3), and hybrid lifts both embedders. But on this small, keyword-rich corpus, Postgres full-text search alone already scores as well as the hybrid. The hybrid is the default because it is never worse here and its vector side covers paraphrases full text can miss, but 33 questions over 6 lectures cannot separate the two at the top. That would take a larger, more varied corpus. Generated answers (faithfulness, citation accuracy) are not evaluated yet.
+- **Hit@k** and **MRR@5**: is a relevant chunk in the top k, and how high. **P@3**: the share of the top 3 that is relevant. **R@3**: the share of all relevant chunks found in the top 3. **nDCG@5**: rank-weighted gain against the best possible order.
+- Each labelled phrase turned out to sit in exactly one chunk, so R@3 equals Hit@3 and P@3 can be at most 0.33 here. They would differ on a corpus where answers spread over several chunks.
+- MiniLM beats the lexical embedder, most of all on paraphrases (0.81 against 0.69 Hit@3), and hybrid lifts both. On this small, keyword-rich corpus full-text search alone scores as well as the hybrid. 33 questions over 6 lectures cannot separate them at the top; that would take a larger, more varied corpus.
+- **The reranker** puts the answer first more often (Hit@1 0.82 to 0.88, MRR 0.88 to 0.91, nDCG 0.90 to 0.93). It cannot raise Hit@3, which it only reorders. It costs about 140 ms per question on CPU.
+- **Confidence** (AUROC: the chance an answerable question scores above an unanswerable one) is 0.85 from the reranker against 0.72 from similarity. Refusing below 0.005 would turn away 63% of the out-of-scope questions but also 9% of answerable ones, all vague paraphrases such as "how do I order courses that depend on other courses". So refusal is off by default (`RAG_MIN_CONFIDENCE`), and the score is reported instead.
+
+`AnswerFaithfulnessEvalTest` checks the groundedness score on hand-written answers to 12 of those questions, each in three versions: faithful to the retrieved passages, adding facts they never state (names, dates, steps), and reusing their words to say the opposite. No LLM is called, so this measures the checker, not a model:
+
+| Answer | Mean groundedness | Flagged as ungrounded |
+|---|---|---|
+| Faithful | 1.00 | 0 of 12 |
+| Invented facts | 0.00 | 12 of 12 |
+| Contradiction | 0.79 | 0 of 12 |
+
+It separates faithful from invented answers completely, and misses contradictions, as designed. The thresholds were set on these same 12 answers, so treat the separation as a sanity check rather than a measured accuracy. The groundedness of a real model's answers has not been measured, because that needs real LLM calls.
 
 ## Tests
 
-`./mvnw verify` runs 233 tests in 46 classes, in 77 s on the machine below, including starting the PostgreSQL and Redis containers. No real external API is called.
+`./mvnw verify` runs 253 tests in 53 classes, in 77 s on the machine below, including starting the PostgreSQL and Redis containers. No real external API is called.
 
-- **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); Reciprocal Rank Fusion; the hashing embedder; insights rules; extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the LeetCode circuit breaker (opens on outages, not on unknown users); which links count as safe (`javascript:`, `data:`, user info, hidden whitespace refused). The LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses, including tool calls, tool results, stop reasons and token usage; the LLM wrapper's metrics and circuit breaker; the cache encodings.
+- **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); the cross-encoder (scores match the model card's reference within 0.05); Reciprocal Rank Fusion; reranking (the best candidates reordered, the top k kept); confidence levels; citation parsing; groundedness of single claims; the hashing embedder; insights rules; extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the LeetCode circuit breaker (opens on outages, not on unknown users); which links count as safe (`javascript:`, `data:`, user info, hidden whitespace refused). The LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses, including tool calls, tool results, stop reasons and token usage; the LLM wrapper's metrics and circuit breaker; the cache encodings.
 - **Integration (Testcontainers: `pgvector/pgvector:pg16`, `redis:7-alpine`),** with the real Flyway migrations and seed:
   - **Job queue:** 8 threads claiming 60 jobs concurrently never claim one twice; dedupe while pending but not after; an expired lease is taken over and the old worker's late "complete" is rejected; a lease expiring on the last attempt buries the job; retries, DEAD and requeue; a permanent failure skips retries.
   - **Sync:** matches recorded once with the earliest acceptance; a second click while queued returns the same job; only the owner or staff can read the job; an unknown user fails in one attempt; a 502 is retried and then succeeds.
@@ -154,12 +175,12 @@ MiniLM clearly beats the lexical embedder, most of all on paraphrased questions 
   - **Accounts and auth:** refresh rotation and reuse; sessions, logout and ending sessions; password change, reset and email verification; login backoff; the forced admin password change; roles and the deny-by-default permission check; forged and tampered tokens; the audit log.
   - **Abuse protection:** per-IP and per-user rate limits with `Retry-After`, separate buckets for refresh, writes and routes; rejected tokens cut off per IP before checking, while valid tokens are never charged and a locked-out IP can still sign in; a forged `X-Forwarded-For` from an untrusted address (real Tomcat); idempotent replays (same response, 422 for a different body, keys per user); script links refused on input and by the database; 413 for oversized bodies, including a chunked body cut off mid-stream (real Tomcat).
   - **Browser:** CORS for listed origins only, no credentials, `X-Token-Transport` refused; security headers on pages, API responses and errors; Swagger UI gets inline styles but never inline script; HSTS only over HTTPS; no inline script in the page.
-  - **RAG:** ingest returns 202 and the lecture becomes READY through its job; the right lecture, excerpt and timestamp come back; a job for a deleted lecture dies without retries; re-indexing rebuilds stale lectures, skips ones with no stored transcript, reuses vectors for unchanged text, and a failed re-index keeps a lecture READY on its old chunks; plus the retrieval evaluation above.
-  - **Assistant (against a scripted model):** the model searches and cites what it found; lecture-only answers are cached until the index version changes, answers that used the asker's data never are; bad arguments, unknown tools and out-of-scope lectures go back to the model as errors; the last turn forces an answer; the time budget stops further calls; cut-off replies are flagged and their tool calls not run; a failing model falls back to quoted passages; the index version rises in Postgres on every index change; the LLM, tool, ranking, cache and indexing metrics are exported without question text.
+  - **RAG:** ingest returns 202 and the lecture becomes READY through its job; the right lecture, excerpt and timestamp come back; a job for a deleted lecture dies without retries; re-indexing rebuilds stale lectures, skips ones with no stored transcript, reuses vectors for unchanged text, and a failed re-index keeps a lecture READY on its old chunks; plus the retrieval and faithfulness evaluations above.
+  - **Assistant (against a scripted model):** the model searches and cites what it found; lecture-only answers are cached until the index version changes, answers that used the asker's data never are; bad arguments, unknown tools and out-of-scope lectures go back to the model as errors; the last turn forces an answer; the time budget stops further calls; cut-off replies are flagged and their tool calls not run; a failing model falls back to quoted passages; the index version rises in Postgres on every index change; the LLM, tool, ranking, cache and indexing metrics are exported without question text; each answer carries its confidence, citation check (a citation of a passage never given is flagged) and groundedness (an invented sentence is listed as unsupported); with `RAG_MIN_CONFIDENCE` set, a question the reranker finds no answer for is answered as not covered.
   - **Validation:** bad bodies, list entries (null ones included) and query parameters all get 400 with one error per field; titles and emails are trimmed first; pooled connections carry a statement timeout, and a busy database is answered 503 with `Retry-After`.
   - Plus catalog, cohorts, admin import, insights, request IDs, health, Prometheus and OpenAPI.
 
-CI runs the same suite with `DSALEDGER_REQUIRE_MODEL=true`, so a missing model fails the build instead of skipping the MiniLM tests, and adds the evaluation table to the run summary.
+CI runs the same suite with `DSALEDGER_REQUIRE_MODEL=true`, so a missing model fails the build instead of skipping the model tests, and adds both evaluation tables to the run summary.
 
 ### End-to-end run
 
@@ -201,6 +222,9 @@ All optional environment variables:
 | **Lectures and AI** | | |
 | `EMBEDDING_PROVIDER` | `onnx` | `onnx` = local MiniLM; `hashing` = model-free lexical embedder; `openai` = any OpenAI-compatible `/embeddings` that accepts `dimensions: 384` |
 | `RAG_RETRIEVAL` | `hybrid` | `hybrid`, `vector` or `text` |
+| `RAG_RERANKER`, `RERANKER_MODEL_DIR` | `onnx`, `~/.cache/dsa-ledger/models/ms-marco-MiniLM-L6-v2` | `onnx` = local cross-encoder over the best 20 candidates; `none` keeps the first-stage order |
+| `RAG_MIN_CONFIDENCE` | `0` (off) | Reranker relevance probability below which a question is answered as not covered without calling the LLM |
+| `RAG_GROUNDEDNESS` | `true` | Score how much of each generated answer the passages support |
 | `LLM_PROVIDER` | `none` | `openai` = any OpenAI-compatible `/chat/completions` (OpenAI, Ollama, vLLM, ...); `anthropic` |
 | `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | | Model and key are required when a provider is set |
 | `LLM_TOOLS` | `true` | Send tools to the provider; `false` for an OpenAI-compatible server without tool support |
@@ -274,7 +298,7 @@ Java 21 (virtual threads), Spring Boot 3.4 (Web, Data JPA, JDBC, Security with t
 - **Nothing has been measured under load.** The k6 scripts exist but have not been run, so there are no throughput or latency figures.
 - **The Kubernetes manifests have only been rendered** with `kubectl kustomize`, not applied to a cluster. The `preStop` sleep action needs Kubernetes 1.30 or later.
 - **The LeetCode client has only been run against canned responses,** not leetcode.com. LeetCode's GraphQL schema is unofficial and can change, its recent list is capped at 20 accepted submissions, and only problems in the catalog are counted.
-- **The assistant has only been run against a scripted model** and canned provider replies, not a real LLM, so its answer quality is unmeasured. Retrieval is evaluated on a small corpus (6 lectures, 33 questions); generated answers are not evaluated at all. Extractive answers are quoted sentences, not explanations.
+- **The assistant has only been run against a scripted model** and canned provider replies, not a real LLM, so its answer quality is unmeasured. Retrieval is evaluated on a small corpus (6 lectures, 33 answerable and 16 unanswerable questions). The groundedness check is tested on hand-written answers, not a model's, and cannot catch contradictions. Extractive answers are quoted sentences, not explanations.
 - **Data leaves the server when a provider is set.** With `LLM_PROVIDER` set, the question, retrieved passages and (through tools) the asker's progress report go to that provider; with `EMBEDDING_PROVIDER=openai`, questions and transcript chunks do. The defaults keep everything local.
 - **No cost accounting or per-user token budget.** Tokens are counted per provider but not priced, and a user is limited only by the 30 questions/min rate limit, while each question can make up to 5 model calls.
 - **Lectures added before transcripts were stored** (the first release) cannot be re-indexed with a new model; until uploaded again they are found through full-text search only, since vector search compares only chunks embedded with the current model.

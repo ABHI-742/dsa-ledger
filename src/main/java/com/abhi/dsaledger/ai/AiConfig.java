@@ -41,6 +41,19 @@ public class AiConfig {
     }
 
     @Bean
+    Reranker reranker(DsaLedgerProperties props) {
+        DsaLedgerProperties.Rag r = props.rag();
+        Reranker reranker = switch (r.reranker()) {
+            case "none" -> Reranker.NONE;
+            case "onnx" -> new OnnxCrossEncoder(java.nio.file.Path.of(r.rerankerModelDir()), r.rerankerMaxTokens(),
+                props.embedding().threads());
+            default -> throw new IllegalStateException("unknown dsaledger.rag.reranker: " + r.reranker());
+        };
+        log.info("Reranker: {}", reranker.name());
+        return reranker;
+    }
+
+    @Bean
     LlmClient llmClient(DsaLedgerProperties props, RestClient.Builder builder, ObservationRegistry observations,
                         MeterRegistry meters) {
         DsaLedgerProperties.Llm l = props.llm();

@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import com.abhi.dsaledger.rag.Confidence;
 import com.abhi.dsaledger.rag.LectureService;
 import com.abhi.dsaledger.rag.LectureService.Source;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -61,14 +62,25 @@ public class SearchLecturesTool implements AgentTool {
         if (found.isEmpty()) {
             return Map.of("passages", List.of(), "note", "no passage matched; try other words");
         }
-        return Map.of("passages", found.stream().map(s -> {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("passages", found.stream().map(s -> {
             Map<String, Object> p = new LinkedHashMap<>();
             p.put("source", "S" + s.n());
             p.put("lecture", s.title());
             p.put("lecture_id", s.lectureId());
             p.put("at", s.timestamp());
+            if (s.rerankScore() != null) {
+                // The reranker's probability that this passage answers the query.
+                p.put("relevance", Math.round(1000 / (1 + Math.exp(-s.rerankScore()))) / 1000.0);
+            }
             p.put("text", s.excerpt());
             return p;
         }).toList());
+        Confidence confidence = Confidence.ofSources(found);
+        if ("low".equals(confidence.level())) {
+            result.put("note", "none of these passages looks relevant; try other words, or say the lectures do not "
+                + "cover it");
+        }
+        return result;
     }
 }

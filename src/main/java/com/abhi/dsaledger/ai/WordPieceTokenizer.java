@@ -92,6 +92,51 @@ public final class WordPieceTokenizer {
         return new Encoding(inputIds, mask);
     }
 
+    /** A sentence pair, as a cross-encoder reads it: segment 0 is the first text, segment 1 the second. */
+    public record PairEncoding(long[] inputIds, long[] attentionMask, long[] tokenTypeIds) {
+    }
+
+    /**
+     * [CLS] a [SEP] b [SEP], cut to maxLength by trimming the longer text first (Hugging Face's
+     * "longest_first"), so a long passage gives way before a short question does.
+     */
+    public PairEncoding encodePair(String a, String b) {
+        List<Integer> first = pieces(a);
+        List<Integer> second = pieces(b);
+        while (first.size() + second.size() > maxLength - 3 && !(first.isEmpty() && second.isEmpty())) {
+            List<Integer> longer = first.size() > second.size() ? first : second;
+            longer.remove(longer.size() - 1);
+        }
+        int n = first.size() + second.size() + 3;
+        long[] ids = new long[n];
+        long[] mask = new long[n];
+        long[] types = new long[n];
+        int i = 0;
+        ids[i++] = cls;
+        for (int id : first) {
+            ids[i++] = id;
+        }
+        ids[i++] = sep;
+        int secondStart = i;
+        for (int id : second) {
+            ids[i++] = id;
+        }
+        ids[i] = sep;
+        for (int t = 0; t < n; t++) {
+            mask[t] = 1;
+            types[t] = t >= secondStart ? 1 : 0;
+        }
+        return new PairEncoding(ids, mask, types);
+    }
+
+    private List<Integer> pieces(String text) {
+        List<Integer> out = new ArrayList<>();
+        for (String word : preTokenize(normalize(text))) {
+            out.addAll(wordPiece(word));
+        }
+        return out;
+    }
+
     /** Token strings (no [CLS]/[SEP]), for tests and debugging. */
     List<String> tokenize(String text) {
         Map<Integer, String> reverse = new HashMap<>();

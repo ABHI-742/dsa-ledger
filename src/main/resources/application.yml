@@ -158,6 +158,15 @@ dsaledger:
     top-k: 4
     # hybrid (vector + full text, fused with RRF) | vector | text
     retrieval: ${RAG_RETRIEVAL:hybrid}
+    # onnx (local cross-encoder ms-marco-MiniLM-L6-v2, default) | none. Reorders the best candidates.
+    reranker: ${RAG_RERANKER:onnx}
+    reranker-model-dir: ${RERANKER_MODEL_DIR:${user.home}/.cache/dsa-ledger/models/ms-marco-MiniLM-L6-v2}
+    rerank-candidates: 20
+    # Reranker relevance probability below which a question is answered as not covered, without the LLM.
+    # 0 (default) turns this off: see the retrieval evaluation in the README for the trade-off.
+    min-confidence: ${RAG_MIN_CONFIDENCE:0}
+    # Score how much of each generated answer the retrieved passages support.
+    groundedness: ${RAG_GROUNDEDNESS:true}
   embedding:
     # onnx (local all-MiniLM-L6-v2, default) | hashing (lexical, no model) | openai (any OpenAI-compatible /embeddings)
     provider: ${EMBEDDING_PROVIDER:onnx}

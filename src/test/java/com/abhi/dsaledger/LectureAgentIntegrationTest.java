@@ -173,6 +173,28 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
+    void everyAnswerCarriesItsConfidenceCitationAndGroundednessChecks() throws Exception {
+        MODEL.replies.add(call("search_lectures", "{\"query\":\"binary search halving logarithmic time\"}"));
+        String invented = "John Mauchly first described binary search at the Moore School in 1946.";
+        MODEL.replies.add(answer("That halving is why binary search runs in logarithmic time [S1]. " + invented
+            + " [S9]"));
+
+        JsonNode a = ask(Map.of("question", "Why is binary search logarithmic? (agent checks test)"));
+
+        // Hashing embedder, no reranker in tests: confidence is the best similarity, reported without a level.
+        assertThat(a.get("confidence").get("basis").asText()).isEqualTo("similarity");
+        assertThat(a.get("confidence").get("score").asDouble()).isPositive();
+        // [S9] was never given to the model.
+        assertThat(a.get("citations").get("outcome").asText()).isEqualTo("unknown_source");
+        assertThat(a.get("citations").get("unknown")).extracting(JsonNode::asInt).containsExactly(9);
+        assertThat(a.get("citations").get("cited")).extracting(JsonNode::asInt).containsExactly(1);
+        // The invented sentence is the unsupported half.
+        assertThat(a.get("groundedness").get("score").asDouble()).isEqualTo(0.5);
+        assertThat(a.get("groundedness").get("unsupported")).extracting(JsonNode::asText)
+            .containsExactly(invented);
+    }
+
+    @Test
     void anAnswerBuiltOnlyFromLecturesIsCachedUntilTheIndexChanges() throws Exception {
         Map<String, Object> q = Map.of("question", "How does binary search narrow the range? (agent cache test)");
         MODEL.replies.add(call("search_lectures", "{\"query\":\"binary search narrow range\"}"));

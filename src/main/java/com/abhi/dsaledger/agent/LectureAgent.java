@@ -49,7 +49,8 @@ import org.springframework.stereotype.Service;
 @Service
 public class LectureAgent {
 
-    static final String PROMPT_VERSION = "agent-1";
+    /** Bump with the system prompt or the cached answer's shape. 2: answers carry confidence, citations, groundedness. */
+    static final String PROMPT_VERSION = "agent-2";
     static final String SYSTEM_PROMPT = """
         You help a learner with data-structures-and-algorithms lectures and their own practice.
         Look things up with the tools; do not answer questions about the lectures from memory.
@@ -97,7 +98,7 @@ public class LectureAgent {
         Timer.Sample sample = Timer.start(meters);
         Optional<String> key = cache.answerKey("agent", PROMPT_VERSION, LectureService.normalisedQuestion(question),
             String.valueOf(lectureId), String.valueOf(k), lectures.retrievalMode(), lectures.embeddingModel(),
-            llm.name(), String.join(",", tools.keySet()));
+            llm.name(), String.join(",", tools.keySet()), lectures.rerankerName());
         Optional<Answer> hit = key.flatMap(cache::findAnswer);
         if (hit.isPresent()) {
             sample.stop(meters.timer("dsaledger.rag.ask", "mode", hit.get().mode(), "cached", "true"));
@@ -169,8 +170,8 @@ public class LectureAgent {
         if (fallbackReason != null) {
             answer = fallback(question, lectureId, k, ctx, steps, fallbackReason, detail);
         } else {
-            answer = new Answer(text, "agent", lectures.retrievalMode(), llm.name(), ctx.sources(),
-                List.copyOf(steps), false, null, truncated);
+            answer = lectures.check(new Answer(text, "agent", lectures.retrievalMode(), llm.name(), ctx.sources(),
+                List.copyOf(steps), false, null, truncated));
             boolean personal = used.stream().map(tools::get).anyMatch(AgentTool::personal);
             if (!personal && answer.cacheable()) {
                 key.ifPresent(kk -> cache.storeAnswer(kk, answer));

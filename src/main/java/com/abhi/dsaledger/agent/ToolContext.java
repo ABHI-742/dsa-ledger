@@ -59,6 +59,6 @@ public final class ToolContext {
 
     private static Source renumber(Source s, int n) {
         return new Source(n, s.lectureId(), s.title(), s.startSeconds(), s.timestamp(), s.link(), s.score(),
-            s.similarity(), s.vectorRank(), s.textRank(), s.excerpt());
+            s.similarity(), s.vectorRank(), s.textRank(), s.rerankScore(), s.excerpt());
     }
 }

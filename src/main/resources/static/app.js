@@ -187,15 +187,36 @@ async function loadLectures() {
     for (const l of await api('/api/lectures')) list.append(el('li', {}, `${l.title} (${l.status === 'READY' ? l.chunks + ' chunks' : l.status.toLowerCase()}) `, ...l.topics.map((t) => el('span', { class: 'tag' }, t))));
   } catch (e) { say(e.message); }
 }
+// What the server checked about an answer: how sure retrieval was, whether the citations exist, and how much of
+// a written answer the passages support. Built with el(), so nothing from the answer is parsed as HTML.
+function answerChecks(a) {
+  const tags = [];
+  const c = a.confidence;
+  if (c && c.score != null) tags.push(c.basis === 'reranker' ? `confidence: ${c.level} (${c.score})` : `best similarity: ${c.score}`);
+  if (a.citations && a.citations.outcome !== 'ok') {
+    tags.push(a.citations.outcome === 'none' ? 'no citations' : `cites missing sources: ${a.citations.unknown.map((n) => 'S' + n).join(', ')}`);
+  }
+  const g = a.groundedness;
+  if (g && g.score != null) tags.push(`supported by the passages: ${Math.round(g.score * 100)}% of ${g.claims} claims`);
+  if (a.fallback) tags.push(`quoted instead: ${a.fallback}`);
+  if (a.truncated) tags.push('cut off at the length limit');
+  const out = tags.length ? [el('p', {}, ...tags.map((t) => el('span', { class: 'tag' }, t)))] : [];
+  if (g && g.unsupported && g.unsupported.length) {
+    out.push(el('p', { class: 'hint' }, 'Not found in the passages: ', ...g.unsupported.map((u) => el('q', {}, u))));
+  }
+  return out;
+}
+
 $('#ask').addEventListener('submit', async (e) => {
   e.preventDefault();
   const out = $('#answer'); out.replaceChildren(el('p', { class: 'hint' }, 'Searching...'));
   try {
     const a = await api('/api/lectures/ask', { method: 'POST', body: { question: new FormData(e.target).get('question') } });
     out.replaceChildren(el('div', { class: 'card' }, el('p', {}, a.answer), el('p', { class: 'hint' }, `mode: ${a.mode}, provider: ${a.provider}`),
+      ...answerChecks(a),
       ...a.sources.map((s) => el('div', {},
         el('strong', {}, `[S${s.n}] ${s.title} @ `), safeUrl(s.link) ? el('a', { href: s.link, target: '_blank', rel: 'noopener' }, s.timestamp) : s.timestamp,
-        ` (score ${s.score})`, el('blockquote', {}, s.excerpt)))));
+        ` (score ${s.score}${s.rerankScore == null ? '' : `, rerank ${s.rerankScore}`})`, el('blockquote', {}, s.excerpt)))));
   } catch (err) { out.replaceChildren(); say(err.message); }
 });
 

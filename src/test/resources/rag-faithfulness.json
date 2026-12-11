@@ -1,0 +1,77 @@
+{
+  "_about": "Hand-written answers to rag-eval.json questions, scored against the passages retrieved for each question. faithful restates the passages; unsupported adds claims the passages never make (names, dates, steps); contradiction reuses the passages' words to say something false. The groundedness scorer should pass the first and flag the second; it is not expected to catch the third.",
+  "answers": [
+    {
+      "q": "Why does binary search run in logarithmic time?",
+      "faithful": "Each step of binary search halves the part of the array that can still hold the target [S1]. That halving is why it takes O of log n time instead of the linear time of a scan [S1].",
+      "unsupported": "Binary search was first described by John Mauchly in 1946 [S1]. Modern CPUs speed it up with branch prediction tables and SIMD gather instructions [S2].",
+      "contradiction": "Binary search runs in linear time, O of n, because each step looks at every element [S1]. The search space stays the same size at each step [S1]."
+    },
+    {
+      "q": "How should I compute mid to avoid overflow?",
+      "faithful": "Computing mid as low plus high divided by two can overflow [S1]. Write low plus high minus low divided by two instead [S1].",
+      "unsupported": "Java fixed this bug in version 1.6 by switching Arrays.binarySearch to an unsigned right shift [S1]. Joshua Bloch reported it at Google in 2006 [S2].",
+      "contradiction": "Computing mid as low plus high divided by two is the safe form that never overflows [S1]. Writing low plus high minus low divided by two is the classic bug [S1]."
+    },
+    {
+      "q": "Why does BFS find the shortest path in an unweighted graph?",
+      "faithful": "Breadth first search explores the graph level by level with a queue [S1]. So the first time it reaches a node, it got there along a shortest path in an unweighted graph [S1].",
+      "unsupported": "Edward Moore published breadth first search in 1959 for routing telephone calls [S1]. Its memory use is bounded by the graph's diameter times the branching factor [S2].",
+      "contradiction": "Breadth first search uses a stack and goes as deep as possible first [S1]. It reaches nodes along the longest path in an unweighted graph [S1]."
+    },
+    {
+      "q": "how do I order courses that depend on other courses",
+      "faithful": "Course prerequisites need a topological sort [S1]. Kahn's algorithm keeps removing nodes with no incoming edges, and if some nodes remain there is a cycle [S1].",
+      "unsupported": "Universities solve this with the Hungarian algorithm on a bipartite matching of semesters [S1]. Tarjan proved in 1976 that it needs quadratic memory [S2].",
+      "contradiction": "Course prerequisites need a depth first search with no visited set [S1]. Kahn's algorithm removes nodes with the most incoming edges, and leftover nodes mean there is no cycle [S1]."
+    },
+    {
+      "q": "How does edit distance compare two strings?",
+      "faithful": "Edit distance compares two strings with a two dimensional table [S1]. Each cell considers insert, delete or replace and takes the cheapest of the three neighbours plus one [S1].",
+      "unsupported": "Vladimir Levenshtein introduced it in 1965 while working on error correcting codes for Soviet satellites [S1]. Spell checkers in browsers limit it to a band of width seven [S2].",
+      "contradiction": "Edit distance compares two strings with a one dimensional greedy scan [S1]. Each cell takes the most expensive of the three neighbours minus one [S1]."
+    },
+    {
+      "q": "how do I know a problem can be solved by caching smaller answers",
+      "faithful": "Two properties tell you dynamic programming applies: overlapping subproblems and optimal substructure [S1]. Optimal substructure means the best answer is built from best answers to smaller pieces [S1].",
+      "unsupported": "Richard Bellman coined the term dynamic programming at RAND in the 1950s to hide math from a defense secretary [S1]. Problems with fewer than twelve states should use brute force instead [S2].",
+      "contradiction": "Dynamic programming applies only when subproblems never overlap [S1]. The best answer is never built from best answers to smaller pieces [S1]."
+    },
+    {
+      "q": "How do I merge k sorted lists?",
+      "faithful": "Put the head of each list in a heap and repeatedly take the smallest [S1]. Then push the next node from the list that element came from [S1].",
+      "unsupported": "Merge k sorted lists is solved fastest with a tournament tree, which Knuth recommends in volume three [S1]. External sorting on tapes in the 1960s used the same idea with six drives [S2].",
+      "contradiction": "Put the tail of each list in a stack and repeatedly take the largest [S1]. Never push the next node from that list [S1]."
+    },
+    {
+      "q": "is building it all at once quicker than adding items one at a time",
+      "faithful": "Yes: building a heap from an unsorted array with heapify takes linear time [S1]. That is faster than inserting the elements one by one [S1].",
+      "unsupported": "Robert Floyd published the bottom up construction in 1964 [S1]. On modern hardware the gain disappears for arrays larger than the L2 cache [S2].",
+      "contradiction": "No: building a heap with heapify takes quadratic time [S1]. That is slower than inserting the elements one by one [S1]."
+    },
+    {
+      "q": "How do I avoid duplicate triples in three sum?",
+      "faithful": "Three sum fixes one element and runs the two pointer search on the rest [S1]. Skip equal neighbours so the same triple is not reported twice [S1].",
+      "unsupported": "Store every triple in a balanced binary search tree keyed by its hash and reject repeats [S1]. This trick comes from a 1999 ACM programming contest in Eindhoven [S2].",
+      "contradiction": "Three sum fixes two elements and scans the rest without any pointers [S1]. Equal neighbours must never be skipped, because each repeated triple has to be reported [S1]."
+    },
+    {
+      "q": "What happens when two keys collide in a hash map?",
+      "faithful": "Two different keys landing in the same bucket is a collision [S1]. Separate chaining keeps a small list in each bucket, while open addressing probes the next free slot [S1].",
+      "unsupported": "Java resolves collisions by encrypting the key a second time with SHA-256 [S1]. Hans Peter Luhn invented this approach at IBM in 1953 [S2].",
+      "contradiction": "Two keys landing in the same bucket can never happen with a good hash function [S1]. Separate chaining probes the next free slot, and open addressing keeps a list in each bucket [S1]."
+    },
+    {
+      "q": "what happens when the table fills up",
+      "faithful": "When the table gets too full, measured by the load factor, it doubles in size [S1]. Every entry is then rehashed, and averaged out inserts stay constant time [S1].",
+      "unsupported": "The table is written to disk and a bloom filter guards it from then on [S1]. Python triples the size instead, since Guido van Rossum measured that in 2001 [S2].",
+      "contradiction": "When the table fills up it halves in size and keeps entries where they are [S1]. After that, inserts take linear time forever [S1]."
+    },
+    {
+      "q": "find two numbers in an unsorted array that add up to the target, in one pass",
+      "faithful": "For each number, check whether target minus that number is already in the map, then add the number [S1]. That finds the pair in a single pass [S1].",
+      "unsupported": "Sort the array with radix sort first, then binary search for each complement [S1]. Interviewers at large companies expect a segment tree here [S2].",
+      "contradiction": "For each number, check whether target plus that number is in a sorted list, before the map is filled [S1]. It always takes two passes over the array [S1]."
+    }
+  ]
+}
