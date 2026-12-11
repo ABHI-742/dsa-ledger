@@ -17,6 +17,7 @@ import com.abhi.dsaledger.rag.LectureService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import com.fasterxml.jackson.databind.JsonNode;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -34,6 +35,15 @@ class LectureRagIntegrationTest extends IntegrationTestBase {
 
     @Autowired
     LectureService lectureService;
+
+    /**
+     * The database is shared by every test class, and other classes index the same sample transcripts. Identical
+     * chunks tie in ranking, so a lecture left behind could outrank another class's copy: remove ours.
+     */
+    @AfterAll
+    void removeLectures() {
+        jdbc.update("DELETE FROM lecture WHERE id IN (?, ?)", binarySearchId, graphsId);
+    }
 
     @BeforeAll
     void ingest() throws Exception {

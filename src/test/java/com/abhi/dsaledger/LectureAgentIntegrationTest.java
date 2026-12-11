@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -105,6 +106,15 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
         user = newUser("agent");
         binarySearchId = add(admin, "Agent test: binary search", "binary-search", "binary-search.vtt");
         graphsId = add(admin, "Agent test: graph traversal", "graph", "graph-traversal.srt");
+    }
+
+    /**
+     * The database is shared by every test class, and other classes index the same sample transcripts. Identical
+     * chunks tie in ranking, so a lecture left behind could outrank another class's copy: remove ours.
+     */
+    @AfterAll
+    void removeLectures() {
+        jdbc.update("DELETE FROM lecture WHERE id IN (?, ?)", binarySearchId, graphsId);
     }
 
     private long add(String admin, String title, String topic, String file) throws Exception {

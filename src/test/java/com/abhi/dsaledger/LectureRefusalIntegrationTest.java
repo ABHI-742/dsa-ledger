@@ -13,6 +13,7 @@ import java.util.Set;
 import com.abhi.dsaledger.ai.Reranker;
 import com.abhi.dsaledger.rag.Groundedness;
 import com.fasterxml.jackson.databind.JsonNode;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -20,6 +21,8 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.TestPropertySource;
 
 /**
@@ -61,7 +64,20 @@ class LectureRefusalIntegrationTest extends IntegrationTestBase {
         }
     }
 
+    @Autowired
+    JdbcTemplate jdbc;
+
     private String user;
+    private long lectureId;
+
+    /**
+     * The database is shared by every test class, and other classes index the same sample transcripts. Identical
+     * chunks tie in ranking, so a lecture left behind could outrank another class's copy: remove ours.
+     */
+    @AfterAll
+    void removeLectures() {
+        jdbc.update("DELETE FROM lecture WHERE id = ?", lectureId);
+    }
 
     @BeforeAll
     void ingest() throws Exception {
@@ -70,6 +86,7 @@ class LectureRefusalIntegrationTest extends IntegrationTestBase {
                 "transcript", Files.readString(Path.of("samples", "binary-search.vtt")))))
             .andExpect(status().isAccepted()));
         awaitJob(r.get("jobId").asLong());
+        lectureId = r.get("lectureId").asLong();
         user = newUser("refusal");
     }
 
