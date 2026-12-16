@@ -65,6 +65,12 @@ public class LeaderboardService {
             if (top == null) {
                 throw new IllegalStateException("null reply");
             }
+            if (top.isEmpty() && Boolean.TRUE.equals(jdbc.queryForObject(
+                    "SELECT EXISTS (SELECT 1 FROM user_score)", Boolean.class))) {
+                // The index is gone (Redis restarted without persistence) but scores exist: answer from Postgres
+                // until the reconciler rebuilds it, rather than showing an empty board.
+                throw new IllegalStateException("index empty");
+            }
             List<Long> ids = top.stream().map(t -> Long.parseLong(t.getValue())).toList();
             Map<Long, Entry> rows = rowsFor(ids);
             List<Entry> ordered = new ArrayList<>(ids.size());

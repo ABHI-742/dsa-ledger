@@ -41,6 +41,10 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      # Set outside local development: Redis holds rate-limit and lockout state (roles cached there are signed).
+      password: ${REDIS_PASSWORD:}
+      ssl:
+        enabled: ${REDIS_SSL:false}
       timeout: 500ms
   threads:
     virtual:
@@ -73,6 +77,9 @@ management:
     sampling:
       probability: ${TRACING_SAMPLE_PROBABILITY:0.1}
   metrics:
+    # Every series carries application="dsa-ledger", which the alert rules select on.
+    tags:
+      application: ${spring.application.name}
     distribution:
       percentiles-histogram:
         http.server.requests: true
@@ -159,6 +166,8 @@ dsaledger:
     recent-limit: 20
     sync-enabled: ${LEETCODE_SYNC_ENABLED:false}
     sync-interval: PT6H
+    # Linking asks the user to put a code in their LeetCode "About me"; syncing waits until it is seen there.
+    require-ownership: ${LEETCODE_REQUIRE_OWNERSHIP:true}
   rag:
     chunk-target-chars: 600
     chunk-overlap-chars: 120
@@ -184,6 +193,18 @@ dsaledger:
     base-url: ${EMBEDDING_BASE_URL:https://api.openai.com/v1}
     api-key: ${EMBEDDING_API_KEY:}
     model: ${EMBEDDING_MODEL:text-embedding-3-small}
+  # Scheduled tasks on this replica (reminders, purges, reconciles); ShedLock keeps each to one replica anyway.
+  scheduling:
+    enabled: ${SCHEDULING_ENABLED:true}
+  # Daily model budgets (input + output tokens) per role; after that, answers quote lecture passages until midnight
+  # UTC. An admin can set one user's budget (PUT /api/admin/users/{id}/llm-budget). Prices are per model, in
+  # millionths of a dollar per million tokens, e.g. prices."[anthropic:claude-haiku-5-5]".input-per-million.
+  ai-budget:
+    enabled: ${AI_BUDGET_ENABLED:true}
+    daily-tokens:
+      USER: ${AI_BUDGET_USER_TOKENS:200000}
+      MODERATOR: ${AI_BUDGET_MODERATOR_TOKENS:1000000}
+      ADMIN: ${AI_BUDGET_ADMIN_TOKENS:1000000}
   llm:
     # none (offline, extractive answers, default) | openai (any OpenAI-compatible /chat/completions) | anthropic
     provider: ${LLM_PROVIDER:none}

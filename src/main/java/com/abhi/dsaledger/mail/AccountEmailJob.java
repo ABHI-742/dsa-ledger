@@ -29,7 +29,14 @@ public class AccountEmailJob implements JobHandler {
 
     @Override
     public Object handle(JsonNode payload, Context ctx) {
-        AccountEmails.Kind kind = AccountEmails.Kind.valueOf(payload.path("kind").asText());
+        AccountEmails.Kind kind;
+        try {
+            kind = AccountEmails.Kind.valueOf(payload.path("kind").asText());
+        } catch (IllegalArgumentException e) {
+            // Retrying cannot fix a payload: fail once, not once per attempt.
+            throw new com.abhi.dsaledger.jobs.Job.PermanentFailure("unknown account email kind: "
+                + payload.path("kind").asText());
+        }
         emails.send(payload.path("userId").asLong(), kind);
         return Map.of("forwarded", kind.name());
     }

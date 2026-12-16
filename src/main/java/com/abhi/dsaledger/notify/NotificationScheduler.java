@@ -58,22 +58,38 @@ public class NotificationScheduler {
         }
     }
 
+    /**
+     * How many hours after its time a reminder or digest is still sent. A run missed during a deploy (or held up by
+     * a lock left behind) is caught up by the next hourly run; the per-day and per-week keys keep it to one.
+     */
+    static final int CATCH_UP_HOURS = 3;
+
     /** Queues what is due at {@code now}. Public so tests can pick the moment. */
     public Run runAt(Instant now) {
         int reminders = 0;
         for (Candidate c : optedIn(NotificationType.STREAK_REMINDER)) {
             ZonedDateTime local = now.atZone(zone(c));
-            if (local.getHour() == config.reminderHour() && notifications.queue(c.userId(),
+            if (within(local.getHour(), config.reminderHour()) && notifications.queue(c.userId(),
                     NotificationType.STREAK_REMINDER, Map.of(),
                     Notifications.Key.once("streak:" + c.userId() + ":" + local.toLocalDate())).isPresent()) {
                 reminders++;
             }
         }
+        for (Candidate c : optedIn(NotificationType.REVIEW_DUE)) {
+            ZonedDateTime local = now.atZone(zone(c));
+            // Queued only when something is due now in the learner's day; the email re-checks when it is sent.
+            if (within(local.getHour(), config.reminderHour()) && dueReviews(c.userId(), local.toLocalDate()) > 0) {
+                notifications.queue(c.userId(), NotificationType.REVIEW_DUE,
+                    Map.of("due", dueReviews(c.userId(), local.toLocalDate())),
+                    Notifications.Key.once("reviews:" + c.userId() + ":" + local.toLocalDate()));
+            }
+        }
+        assignmentsDueSoon(now);
         int digests = 0;
         for (Candidate c : optedIn(NotificationType.WEEKLY_DIGEST)) {
             ZonedDateTime local = now.atZone(zone(c));
             LocalDate day = local.toLocalDate();
-            if (day.getDayOfWeek() == config.digestDay() && local.getHour() == config.digestHour()
+            if (day.getDayOfWeek() == config.digestDay() && within(local.getHour(), config.digestHour())
                     && notifications.queue(c.userId(), NotificationType.WEEKLY_DIGEST, Map.of(),
                     Notifications.Key.once("digest:" + c.userId() + ":" + day.get(IsoFields.WEEK_BASED_YEAR) + "-W"
                         + day.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR))).isPresent()) {
@@ -83,13 +99,68 @@ public class NotificationScheduler {
         return new Run(reminders, digests);
     }
 
-    /** Deletes delivery records past the retention period. */
+    private int dueReviews(long userId, LocalDate today) {
+        Integer n = jdbc.queryForObject("SELECT count(*) FROM review_card WHERE user_id = ? AND due_on <= ?",
+            Integer.class, userId, java.sql.Date.valueOf(today));
+        return n == null ? 0 : n;
+    }
+
+    /**
+     * Assignments due within a day: each member with unsolved problems in it is told once. The assignment is then
+     * marked, so later runs skip it; members who join after that are not told.
+     */
+    void assignmentsDueSoon(Instant now) {
+        List<Map<String, Object>> due = jdbc.queryForList("""
+            SELECT a.id, a.title, a.due_at, c.name FROM cohort_assignment a JOIN cohort c ON c.id = a.cohort_id
+            WHERE NOT a.due_soon_notified AND a.due_at > ? AND a.due_at <= ?
+            """, java.sql.Timestamp.from(now), java.sql.Timestamp.from(now.plus(java.time.Duration.ofDays(1))));
+        for (Map<String, Object> a : due) {
+            long id = ((Number) a.get("id")).longValue();
+            List<Map<String, Object>> members = jdbc.queryForList("""
+                SELECT m.user_id, count(*) FILTER (WHERE s.problem_id IS NULL) AS remaining
+                FROM cohort_assignment ca
+                JOIN cohort_member m ON m.cohort_id = ca.cohort_id
+                JOIN cohort_assignment_problem p ON p.assignment_id = ca.id
+                LEFT JOIN solved_problem s ON s.user_id = m.user_id AND s.problem_id = p.problem_id
+                WHERE ca.id = ?
+                GROUP BY m.user_id
+                """, id);
+            String dueAt = ((java.sql.Timestamp) a.get("due_at")).toInstant().toString();
+            for (Map<String, Object> m : members) {
+                long remaining = ((Number) m.get("remaining")).longValue();
+                if (remaining > 0) {
+                    notifications.queue(((Number) m.get("user_id")).longValue(), NotificationType.ASSIGNMENT_DUE_SOON,
+                        Map.of("title", a.get("title"), "cohort", a.get("name"), "dueAt", dueAt,
+                            "remaining", remaining),
+                        Notifications.Key.once("assignment-due:" + id + ":" + m.get("user_id")));
+                }
+            }
+            jdbc.update("UPDATE cohort_assignment SET due_soon_notified = true WHERE id = ?", id);
+        }
+    }
+
+    private static boolean within(int hour, int start) {
+        return hour >= start && hour < start + CATCH_UP_HOURS;
+    }
+
+    /**
+     * Daily upkeep, on whether or not the schedules are enabled: deletes delivery records past the retention
+     * period, and marks FAILED any notification still PENDING a day later with no job left to send it (its job
+     * was lost), so it shows in the log and its dedupe key no longer blocks a new one forever.
+     */
     @Scheduled(cron = "0 37 4 * * *")
     @SchedulerLock(name = "notification-purge")
     public void purgeOld() {
+        int stranded = jdbc.update("""
+            UPDATE notification n SET status = 'FAILED', reason = 'no job left to send it'
+            WHERE n.status = 'PENDING' AND n.created_at < now() - interval '1 day'
+              AND NOT EXISTS (SELECT 1 FROM job j WHERE j.dedupe_key = 'notification:' || n.id
+                                                    AND j.status IN ('QUEUED', 'RUNNING'))
+            """);
         int n = jdbc.update("DELETE FROM notification WHERE status <> 'PENDING' AND created_at < ?",
             Timestamp.from(Instant.now().minus(config.retention())));
-        log.info("Purged {} notifications older than {}", n, config.retention());
+        log.info("Purged {} notifications older than {}; marked {} stranded ones failed", n, config.retention(),
+            stranded);
     }
 
     private List<Candidate> optedIn(NotificationType type) {

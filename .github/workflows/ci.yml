@@ -1,10 +1,20 @@
 name: CI
 on:
   push:
+    branches: [main, production-hardening]
+    tags: ['v*']
   pull_request:
+# Read-only by default; the image job asks for what it needs.
+permissions:
+  contents: read
+# A newer push to the same branch or pull request cancels the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -42,9 +52,68 @@ jobs:
               echo "::error title=$(basename "$f" .txt)::$summary"
             fi
           done
-  docker:
+  # Builds the image (layer cache in GitHub Actions), scans it, and on a push publishes it to GHCR with an SBOM
+  # and provenance. Deploy by the digest in the run summary, never by a moving tag.
+  image:
+    needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
     steps:
       - uses: actions/checkout@v5
-      # Plain progress so the full Maven output shows in the log if the build fails.
-      - run: docker build --progress=plain -t dsa-ledger:ci .
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=long
+            type=semver,pattern={{version}}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' }}
+          load: ${{ github.event_name != 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          sbom: ${{ github.event_name == 'push' }}
+          provenance: ${{ github.event_name == 'push' && 'mode=max' || 'false' }}
+      # Fails on fixable critical and high vulnerabilities in the image (OS packages and Java libraries).
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+          format: sarif
+          output: trivy.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('trivy.sarif') != ''
+        with:
+          sarif_file: trivy.sarif
+      - name: Image digest
+        if: github.event_name == 'push'
+        run: echo "Deploy with digest \`${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+  # The manifests must render, and the alert rules must parse.
+  manifests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: kubectl kustomize deploy/k8s > /dev/null && kubectl kustomize deploy/k8s/monitoring > /dev/null
+      - name: Check alert rules
+        run: |
+          docker run --rm -v "$PWD/deploy/k8s:/k8s" --entrypoint /bin/sh prom/prometheus:v3.1.0 -c \
+            "sed -n '/^spec:/,\$p' /k8s/monitoring/prometheus-rules.yaml | sed '1d; s/^  //' > /tmp/rules.yaml && promtool check rules /tmp/rules.yaml"

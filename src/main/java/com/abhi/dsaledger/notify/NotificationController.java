@@ -7,6 +7,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import com.abhi.dsaledger.audit.SecurityAudit;
+import com.abhi.dsaledger.audit.SecurityEventType;
 import com.abhi.dsaledger.auth.CurrentUser;
 import com.abhi.dsaledger.insights.UserTimeZones;
 import com.abhi.dsaledger.user.AppUser;
@@ -54,9 +56,11 @@ public class NotificationController {
     private final UserTimeZones zones;
     private final AppUserRepository users;
     private final JdbcTemplate jdbc;
+    private final SecurityAudit audit;
 
     public NotificationController(NotificationPreferences preferences, UserTimeZones zones, AppUserRepository users,
-                                  JdbcTemplate jdbc) {
+                                  JdbcTemplate jdbc, SecurityAudit audit) {
+        this.audit = audit;
         this.preferences = preferences;
         this.zones = zones;
         this.users = users;
@@ -97,20 +101,30 @@ public class NotificationController {
         if (zone != null) {
             zones.set(userId, zone);
         }
+        Map<NotificationType, Boolean> before = preferences.all(userId);
+        Map<String, Boolean> changed = new java.util.TreeMap<>();
         enabled.forEach((name, on) -> {
             NotificationType type = NotificationType.parse(name).orElseThrow();
             if (!type.required()) {
                 preferences.set(userId, type, on);
+                if (!on.equals(before.get(type))) {
+                    changed.put(type.name(), on);
+                }
             }
         });
+        if (!changed.isEmpty()) {
+            // Turning messages off is a step an intruder might take; the owner can see it in their security log.
+            audit.record(SecurityEventType.NOTIFICATIONS_CHANGED, userId, null, Map.of("enabled", changed));
+        }
         return settingsOf(userId);
     }
 
     /** The caller's recent notifications, newest first, with what happened to each. */
     @GetMapping("/api/me/notifications")
     public List<Delivery> mine(@AuthenticationPrincipal Jwt jwt,
-                               @RequestParam(defaultValue = "20") @Min(1) @Max(100) int limit) {
-        return find(CurrentUser.id(jwt), null, limit);
+                               @RequestParam(defaultValue = "20") @Min(1) @Max(100) int limit,
+                               @RequestParam(required = false) @Min(1) Long before) {
+        return find(CurrentUser.id(jwt), null, before, limit);
     }
 
     /**
@@ -119,7 +133,9 @@ public class NotificationController {
      * web page, which asks first, and mail clients use the List-Unsubscribe-Post header (RFC 8058) to post here.
      */
     @PostMapping("/api/notifications/unsubscribe")
-    public Unsubscribed unsubscribe(@RequestParam @Size(max = 120) String token) {
+    public Unsubscribed unsubscribe(@RequestParam @Size(max = 160) String token) {
+        // The token may come in the URL (mail clients, RFC 8058, can only post to the List-Unsubscribe URL) or as a
+        // form field in the body, which the web page uses so that proxies do not log it.
         NotificationType type = preferences.unsubscribe(token)
             .orElseThrow(() -> ApiException.badRequest("this unsubscribe link is not valid"));
         return new Unsubscribed(type, type.description());
@@ -130,8 +146,9 @@ public class NotificationController {
     @PreAuthorize("hasAuthority('audit:read')")
     public List<Delivery> all(@RequestParam(required = false) Long userId,
                               @RequestParam(required = false) DeliveryStatus status,
-                              @RequestParam(defaultValue = "100") @Min(1) @Max(500) int limit) {
-        return find(userId, status == null ? null : status.name(), limit);
+                              @RequestParam(defaultValue = "100") @Min(1) @Max(500) int limit,
+                              @RequestParam(required = false) @Min(1) Long before) {
+        return find(userId, status == null ? null : status.name(), before, limit);
     }
 
     public enum DeliveryStatus { PENDING, SENT, SKIPPED, FAILED }
@@ -146,15 +163,17 @@ public class NotificationController {
         return new Settings(user.getEmail(), user.isEmailVerified(), zones.of(userId).getId(), kinds);
     }
 
-    private List<Delivery> find(Long userId, String status, int limit) {
+    /** Newest first; {@code before} is the id of the last row of the previous page (keyset paging). */
+    private List<Delivery> find(Long userId, String status, Long before, int limit) {
         return jdbc.query("""
             SELECT id, user_id, type, status, recipient, subject, reason, created_at, sent_at FROM notification
-            WHERE (?::bigint IS NULL OR user_id = ?) AND (?::varchar IS NULL OR status = ?)
-            ORDER BY created_at DESC, id DESC LIMIT ?
+            WHERE channel = 'EMAIL' AND (?::bigint IS NULL OR user_id = ?) AND (?::varchar IS NULL OR status = ?)
+              AND (?::bigint IS NULL OR id < ?)
+            ORDER BY id DESC LIMIT ?
             """, (rs, i) -> new Delivery(rs.getLong(1), (Long) rs.getObject(2), rs.getString(3), rs.getString(4),
                 rs.getString(5), rs.getString(6), rs.getString(7), rs.getTimestamp(8).toInstant(),
                 instant(rs.getTimestamp(9))),
-            userId, userId, status, status, limit);
+            userId, userId, status, status, before, before, limit);
     }
 
     private static Instant instant(Timestamp t) {

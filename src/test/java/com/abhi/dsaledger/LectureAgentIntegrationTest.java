@@ -3,6 +3,7 @@ package com.abhi.dsaledger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.nio.file.Files;
@@ -157,6 +158,53 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
+    void modelUseIsChargedToTheAskerAndASpentBudgetFallsBackToPassagesWithAnInboxNotice() throws Exception {
+        String learner = newUser("budget");
+        long id = jdbc.queryForObject("SELECT id FROM app_user WHERE username = ?", Long.class, usernameOf(learner));
+        mvc.perform(jsonBody(auth(put("/api/admin/users/" + id + "/llm-budget"), admin),
+            Map.of("dailyTokens", 400))).andExpect(status().isOk());
+
+        MODEL.replies.add(call("search_lectures", "{\"query\":\"binary search halving\"}"));
+        MODEL.replies.add(answer("It halves the range each step [S1]."));
+        JsonNode first = body(mvc.perform(jsonBody(auth(post("/api/lectures/ask"), learner),
+            Map.of("question", "Why does binary search halve? (budget test)"))).andExpect(status().isOk()));
+        assertThat(first.get("mode").asText()).isEqualTo("agent");
+
+        // Two calls: (120 + 15) + (300 + 40) = 475 tokens, over the 400 budget.
+        JsonNode usage = body(mvc.perform(auth(get("/api/me/llm-usage"), learner)));
+        assertThat(usage.get("dailyTokens").asLong()).isEqualTo(400);
+        assertThat(usage.get("usedToday").asLong()).isEqualTo(475);
+        assertThat(usage.get("remainingToday").asLong()).isZero();
+        assertThat(usage.get("days").get(0).get("calls").asInt()).isEqualTo(2);
+        assertThat(usage.get("days").get(0).get("purpose").asText()).isEqualTo("agent");
+
+        // Spent: no model call (nothing is scripted, so one would fail), the passages answer instead.
+        JsonNode second = body(mvc.perform(jsonBody(auth(post("/api/lectures/ask"), learner),
+            Map.of("question", "What does binary search need? (budget test 2)"))).andExpect(status().isOk()));
+        assertThat(second.get("mode").asText()).isEqualTo("extractive");
+        assertThat(second.get("fallback").asText()).isEqualTo("daily_ai_budget_reached");
+        assertThat(MODEL.requests).hasSize(2);
+        body(mvc.perform(jsonBody(auth(post("/api/lectures/ask"), learner),
+            Map.of("question", "What does binary search need? (budget test 3)"))).andExpect(status().isOk()));
+
+        // One in-app notice per day, however many questions follow.
+        assertThat(body(mvc.perform(auth(get("/api/me/inbox/unread-count"), learner))).get("unread").asInt())
+            .isEqualTo(1);
+        JsonNode inbox = body(mvc.perform(auth(get("/api/me/inbox"), learner)));
+        assertThat(inbox).hasSize(1);
+        assertThat(inbox.get(0).get("type").asText()).isEqualTo("AI_BUDGET_REACHED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM notification n JOIN app_user u ON u.id = n.user_id "
+            + "WHERE u.username = ? AND n.channel = 'EMAIL'", Integer.class, usernameOf(learner))).isZero();
+
+        // The admin view lists the learner, and the change was audited.
+        JsonNode all = body(mvc.perform(auth(get("/api/admin/llm-usage"), admin)));
+        assertThat(all.findValuesAsText("username")).contains(usernameOf(learner));
+        mvc.perform(auth(get("/api/admin/llm-usage"), learner)).andExpect(status().isForbidden());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM security_event WHERE type = 'LLM_BUDGET_CHANGED' "
+            + "AND details->>'user' = ?", Integer.class, String.valueOf(id))).isEqualTo(1);
+    }
+
+    @Test
     void theModelSearchesTheLecturesAndCitesWhatItFound() throws Exception {
         MODEL.replies.add(call("search_lectures", "{\"query\":\"binary search logarithmic time halving\"}"));
         MODEL.replies.add(answer("Each step halves the range, so it takes log n steps [S1]."));
@@ -175,7 +223,8 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
 
         // The first request offered every tool; the second carried the passages back as a tool result.
         assertThat(MODEL.requests.get(0).tools()).extracting(Chat.Tool::name)
-            .containsExactlyInAnyOrder("search_lectures", "list_lectures", "find_problems", "get_my_progress");
+            .containsExactlyInAnyOrder("search_lectures", "list_lectures", "find_problems", "get_my_progress",
+                "get_my_reviews");
         assertThat(MODEL.requests.get(0).forceAnswer()).isFalse();
         Chat.ToolResult result = lastResults().get(0);
         assertThat(result.error()).isFalse();

@@ -10,9 +10,13 @@ import org.springframework.data.repository.query.Param;
 
 public interface AppUserRepository extends JpaRepository<AppUser, Long> {
 
-    Optional<AppUser> findByUsernameIgnoreCase(String username);
+    // lower(), not Spring Data's IgnoreCase (which compares upper()): the unique index is on lower(username),
+    // so these are index lookups rather than a scan of every account on each login.
+    @Query("SELECT u FROM AppUser u WHERE lower(u.username) = lower(:username)")
+    Optional<AppUser> findByUsernameIgnoreCase(@Param("username") String username);
 
-    boolean existsByUsernameIgnoreCase(String username);
+    @Query("SELECT count(u) > 0 FROM AppUser u WHERE lower(u.username) = lower(:username)")
+    boolean existsByUsernameIgnoreCase(@Param("username") String username);
 
     List<AppUser> findByLeetcodeUsernameIsNotNull();
 

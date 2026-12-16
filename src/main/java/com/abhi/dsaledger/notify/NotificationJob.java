@@ -79,7 +79,7 @@ public class NotificationJob implements JobHandler {
         if (row.recipient() == null && !user.isEmailVerified() && !type.allowsUnverifiedAddress()) {
             return skip(row, "address not verified");
         }
-        NotificationTemplates.Outcome outcome = templates.render(type, user, row.params());
+        NotificationTemplates.Outcome outcome = templates.render(type, user, row.params(), row.id());
         if (outcome instanceof NotificationTemplates.Skip s) {
             return skip(row, s.reason());
         }

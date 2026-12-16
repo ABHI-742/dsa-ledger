@@ -67,7 +67,9 @@ public record DsaLedgerProperties(Jwt jwt, Admin admin, LeetCode leetcode, Rag r
     public record Audit(Duration retention) {
     }
 
-    public record LeetCode(String baseUrl, int recentLimit, boolean syncEnabled, Duration syncInterval) {
+    /** {@code requireOwnership}: sync a linked account only after its owner has proved it is theirs. */
+    public record LeetCode(String baseUrl, int recentLimit, boolean syncEnabled, Duration syncInterval,
+                           @DefaultValue("true") boolean requireOwnership) {
     }
 
     /**

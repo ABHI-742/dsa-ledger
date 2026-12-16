@@ -12,6 +12,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import com.abhi.dsaledger.auth.AccountRecoveryWindow;
 import com.abhi.dsaledger.auth.AccountTokens;
 import com.abhi.dsaledger.config.DsaLedgerProperties;
 import com.abhi.dsaledger.insights.InsightsCalculator.Report;
@@ -51,10 +52,18 @@ public class NotificationTemplates {
     private final LeaderboardService leaderboard;
     private final UserTimeZones zones;
     private final JdbcTemplate jdbc;
+    private final java.time.Clock clock;
+    private com.abhi.dsaledger.review.ReviewService reviews;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setReviews(com.abhi.dsaledger.review.ReviewService reviews) {
+        this.reviews = reviews;
+    }
 
     public NotificationTemplates(AccountTokens tokens, DsaLedgerProperties props, NotificationPreferences preferences,
                                  ProgressReports reports, LeaderboardService leaderboard, UserTimeZones zones,
-                                 JdbcTemplate jdbc) {
+                                 JdbcTemplate jdbc, java.time.Clock clock) {
+        this.clock = clock;
         this.tokens = tokens;
         this.account = props.account();
         this.preferences = preferences;
@@ -64,14 +73,23 @@ public class NotificationTemplates {
         this.jdbc = jdbc;
     }
 
+    /** For previews and tests: links are issued as for a message with no id of its own. */
     public Outcome render(NotificationType type, AppUser user, JsonNode params) {
+        return render(type, user, params, -1);
+    }
+
+    /**
+     * Renders one notification. Links in it are issued for {@code notificationId}, so rendering the same
+     * notification again (a retried send) repeats the same link instead of cancelling the first one.
+     */
+    public Outcome render(NotificationType type, AppUser user, JsonNode params, long notificationId) {
         String hello = "Hello " + user.getUsername() + ",\n\n";
         return switch (type) {
             case VERIFY_EMAIL -> {
                 if (user.isEmailVerified()) {
                     yield new Skip("already verified");
                 }
-                String token = tokens.issue(user.getId(), AccountTokens.Purpose.VERIFY_EMAIL, user.getEmail(),
+                String token = issue(notificationId, user, AccountTokens.Purpose.VERIFY_EMAIL, user.getEmail(),
                     account.verifyTokenTtl());
                 yield message(type, user, "Confirm your email for DSA Ledger", hello + """
                     Confirm this address so you can use it to reset your password:
@@ -82,7 +100,7 @@ public class NotificationTemplates {
                     """.formatted(base(), token, human(account.verifyTokenTtl())));
             }
             case PASSWORD_RESET -> {
-                String token = tokens.issue(user.getId(), AccountTokens.Purpose.PASSWORD_RESET, user.getEmail(),
+                String token = issue(notificationId, user, AccountTokens.Purpose.PASSWORD_RESET, user.getEmail(),
                     account.resetTokenTtl());
                 yield message(type, user, "Reset your DSA Ledger password", hello + """
                     Someone asked to reset the password of your account. To choose a new one, open:
@@ -98,14 +116,27 @@ public class NotificationTemplates {
 
                 If this was not you, reset your password now at %s/ (Account, "Forgot password").
                 """.formatted(base()));
-            case EMAIL_CHANGED -> message(type, user, "The email address of your DSA Ledger account was changed",
-                hello + """
-                    The email address of your account was changed to %s. This old address will no longer get
-                    password reset links.
+            case EMAIL_CHANGED -> {
+                String previous = jdbc.query("SELECT previous_email FROM app_user WHERE id = ?",
+                    (rs, i) -> rs.getString(1), user.getId()).stream().findFirst().orElse(null);
+                if (previous == null) {
+                    yield new Skip("the change was already undone");
+                }
+                String token = issue(notificationId, user, AccountTokens.Purpose.REVERT_EMAIL, previous,
+                    AccountRecoveryWindow.REVERT);
+                yield message(type, user, "The email address of your DSA Ledger account was changed", hello + """
+                    The email address of your account was changed to %s.
 
-                    If this was not you, someone knows your password: sign in, change it, and set your address back.
-                    If you can no longer sign in, reply to this email.
-                    """.formatted(params.path("newAddress").asText("a new address")));
+                    If this was not you, undo it here:
+
+                    %s/#revert-email=%s
+
+                    That puts this address back, logs out every session and sends a password reset link to this
+                    address, so whoever made the change can no longer sign in. The link works once and expires in
+                    %s. Until then, notices about your password also come to this address.
+                    """.formatted(params.path("newAddress").asText("a new address"), base(), token,
+                    human(AccountRecoveryWindow.REVERT)));
+            }
             case ACCOUNT_LOCKED -> message(type, user, "Sign-in to your DSA Ledger account was locked", hello + """
                 After several wrong passwords in a row, sign-in to your account is locked for %s.
                 The last attempt came from %s.
@@ -164,12 +195,27 @@ public class NotificationTemplates {
                         : "The lecture cannot answer questions until it is indexed."));
             case STREAK_REMINDER -> streakReminder(type, user, hello);
             case WEEKLY_DIGEST -> digest(type, user, hello);
+            case AI_BUDGET_REACHED -> new Skip("in-app only");
+            case REVIEW_DUE -> reviewDue(type, user, hello);
+            case ASSIGNMENT_CREATED -> message(type, user, "New assignment in " + params.path("cohort").asText(),
+                hello + """
+                    The cohort "%s" has a new assignment, "%s": %d problem(s), due %s.
+                    See it at %s/
+                    """.formatted(params.path("cohort").asText(), params.path("title").asText(),
+                    params.path("problems").asInt(), when(user, params.path("dueAt").asText(null)), base()));
+            case ASSIGNMENT_DUE_SOON -> message(type, user, "Due soon: " + params.path("title").asText(), hello + """
+                The assignment "%s" in "%s" is due %s, and %d of its problems are still unsolved.
+                See it at %s/
+                """.formatted(params.path("title").asText(), params.path("cohort").asText(),
+                when(user, params.path("dueAt").asText(null)), params.path("remaining").asInt(), base()));
         };
     }
 
     private Outcome streakReminder(NotificationType type, AppUser user, String hello) {
         ZoneId zone = zones.of(user.getId());
-        if (solvedSince(user.getId(), LocalDate.now(zone).atStartOfDay(zone).toInstant()) > 0) {
+        LocalDate today = LocalDate.now(clock.withZone(zone));
+        if (solvedBetween(user.getId(), today.atStartOfDay(zone).toInstant(),
+                today.plusDays(1).atStartOfDay(zone).toInstant()) > 0) {
             return new Skip("already solved today");
         }
         Report report = reports.forUser(user.getId());
@@ -187,11 +233,27 @@ public class NotificationTemplates {
             """.formatted(streak, streak == 1 ? "" : "s", zone.getId(), next, base()));
     }
 
+    private Outcome reviewDue(NotificationType type, AppUser user, String hello) {
+        java.util.List<com.abhi.dsaledger.review.ReviewService.Due> due = reviews.due(user.getId(), 5);
+        if (due.isEmpty()) {
+            return new Skip("nothing due");
+        }
+        int total = reviews.dueCount(user.getId());
+        StringBuilder body = new StringBuilder(hello).append("%d solved problem%s due for review today:%n%n"
+            .formatted(total, total == 1 ? " is" : "s are"));
+        due.forEach(d -> body.append("  - %s (%s)%n".formatted(d.title(), d.difficulty().toLowerCase(Locale.ROOT))));
+        body.append("%nReview one, then rate how well you remembered it: %s/%n".formatted(base()));
+        return message(type, user, "%d problem%s to review today".formatted(total, total == 1 ? "" : "s"),
+            body.toString());
+    }
+
     private Outcome digest(NotificationType type, AppUser user, String hello) {
         ZoneId zone = zones.of(user.getId());
-        LocalDate today = LocalDate.now(zone);
+        LocalDate today = LocalDate.now(clock.withZone(zone));
         LocalDate from = today.minusDays(7);
-        int thisWeek = solvedSince(user.getId(), from.atStartOfDay(zone).toInstant());
+        // The seven days before today, as the dates in the email say; today's solves count next week.
+        int thisWeek = solvedBetween(user.getId(), from.atStartOfDay(zone).toInstant(),
+            today.atStartOfDay(zone).toInstant());
         Report report = reports.forUser(user.getId());
         LeaderboardService.MyRank rank = leaderboard.myRank(user.getId());
         StringBuilder body = new StringBuilder(hello);
@@ -221,6 +283,13 @@ public class NotificationTemplates {
     }
 
     /** Adds the footer, and for kinds that can be turned off, an unsubscribe link and one-click headers. */
+    private String issue(long notificationId, AppUser user, AccountTokens.Purpose purpose, String email,
+                         java.time.Duration ttl) {
+        return notificationId > 0
+            ? tokens.issueFor(notificationId, user.getId(), purpose, email, ttl)
+            : tokens.issue(user.getId(), purpose, email, ttl);
+    }
+
     private Message message(NotificationType type, AppUser user, String subject, String body) {
         StringBuilder text = new StringBuilder(body.stripTrailing()).append("\n\n-- \n");
         Map<String, String> headers = new LinkedHashMap<>();
@@ -235,12 +304,14 @@ public class NotificationTemplates {
             });
         }
         text.append("Choose which emails you get: ").append(base()).append("/#notifications\n");
-        return new Message(subject, text.toString(), headers);
+        // Subjects can carry user-supplied text (a lecture title): no line breaks or other control characters.
+        return new Message(subject.replaceAll("\\p{Cntrl}", " ").strip(), text.toString(), headers);
     }
 
-    private int solvedSince(long userId, Instant since) {
-        Integer n = jdbc.queryForObject("SELECT count(*) FROM solved_problem WHERE user_id = ? AND solved_at >= ?",
-            Integer.class, userId, Timestamp.from(since));
+    private int solvedBetween(long userId, Instant from, Instant until) {
+        Integer n = jdbc.queryForObject(
+            "SELECT count(*) FROM solved_problem WHERE user_id = ? AND solved_at >= ? AND solved_at < ?",
+            Integer.class, userId, Timestamp.from(from), Timestamp.from(until));
         return n == null ? 0 : n;
     }
 

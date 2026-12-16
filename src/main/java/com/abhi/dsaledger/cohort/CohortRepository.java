@@ -27,6 +27,16 @@ public interface CohortRepository extends JpaRepository<Cohort, Long> {
     @Query(value = "SELECT count(*) FROM cohort_member WHERE cohort_id = :cohortId", nativeQuery = true)
     long memberCount(@Param("cohortId") long cohortId);
 
+    /** Member counts of several cohorts in one query (cohort id, count). */
+    @Query(value = """
+        SELECT cohort_id, count(*) FROM cohort_member WHERE cohort_id IN (:ids) GROUP BY cohort_id
+        """, nativeQuery = true)
+    List<Object[]> memberCounts(@Param("ids") java.util.Collection<Long> ids);
+
+    /** Locks the cohort row, so a leave and a join (or two leaves) decide on the same member list. */
+    @Query(value = "SELECT * FROM cohort WHERE id = :id FOR UPDATE", nativeQuery = true)
+    Optional<Cohort> lockById(@Param("id") long id);
+
     @Modifying
     @Query(value = """
         INSERT INTO cohort_member (cohort_id, user_id) VALUES (:cohortId, :userId)

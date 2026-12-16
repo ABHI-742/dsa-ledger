@@ -24,8 +24,9 @@ public class SecurityEventController {
     /** The caller's own account activity: logins, failures, password and session changes. */
     @GetMapping("/api/me/security-events")
     public List<SecurityAudit.Event> mine(@AuthenticationPrincipal Jwt jwt,
-                                          @RequestParam(defaultValue = "50") @Min(1) @Max(200) int limit) {
-        return audit.find(CurrentUser.id(jwt), null, limit);
+                                          @RequestParam(defaultValue = "50") @Min(1) @Max(200) int limit,
+                                          @RequestParam(required = false) @Min(1) Long before) {
+        return audit.find(CurrentUser.id(jwt), null, before, limit);
     }
 
     /** Audit view across accounts (admins), filterable by user and event type. */
@@ -33,7 +34,8 @@ public class SecurityEventController {
     @PreAuthorize("hasAuthority('audit:read')")
     public List<SecurityAudit.Event> all(@RequestParam(required = false) Long userId,
                                          @RequestParam(required = false) SecurityEventType type,
-                                         @RequestParam(defaultValue = "100") @Min(1) @Max(500) int limit) {
-        return audit.find(userId, type == null ? null : type.name(), limit);
+                                         @RequestParam(defaultValue = "100") @Min(1) @Max(500) int limit,
+                                         @RequestParam(required = false) @Min(1) Long before) {
+        return audit.find(userId, type == null ? null : type.name(), before, limit);
     }
 }

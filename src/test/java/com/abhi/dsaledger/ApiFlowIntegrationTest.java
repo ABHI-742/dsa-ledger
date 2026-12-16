@@ -42,9 +42,14 @@ class ApiFlowIntegrationTest extends IntegrationTestBase {
 
     @Test
     void catalogIsPublicAndFilters() throws Exception {
+        // Counted, not hard-coded: other test classes import problems into the shared database.
+        int hard = jdbcForJobs.queryForObject("SELECT count(*) FROM problem WHERE difficulty = 'HARD'", Integer.class);
+        int graph = jdbcForJobs.queryForObject("SELECT count(*) FROM problem_topic WHERE topic = 'graph'",
+            Integer.class);
+        assertThat(hard).isGreaterThanOrEqualTo(10);
         mvc.perform(get("/api/problems").param("difficulty", "HARD").param("size", "100"))
             .andExpect(status().isOk())
-            .andExpect(jsonPath("$.total").value(10))
+            .andExpect(jsonPath("$.total").value(hard))
             .andExpect(jsonPath("$.items[*].difficulty", everyItem(org.hamcrest.Matchers.is("HARD"))))
             .andExpect(jsonPath("$.items[0].solved").doesNotExist());
 
@@ -55,7 +60,7 @@ class ApiFlowIntegrationTest extends IntegrationTestBase {
             .andExpect(jsonPath("$.topics", hasItem("hash-table")));
         mvc.perform(get("/api/problems/nope")).andExpect(status().isNotFound())
             .andExpect(jsonPath("$.requestId").exists());
-        mvc.perform(get("/api/topics")).andExpect(jsonPath("$[?(@.topic=='graph')].problems").value(4));
+        mvc.perform(get("/api/topics")).andExpect(jsonPath("$[?(@.topic=='graph')].problems").value(graph));
         mvc.perform(get("/api/problems").param("size", "500")).andExpect(status().isBadRequest());
     }
 

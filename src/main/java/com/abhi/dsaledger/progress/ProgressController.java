@@ -2,7 +2,10 @@ package com.abhi.dsaledger.progress;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 
+import com.abhi.dsaledger.audit.SecurityAudit;
+import com.abhi.dsaledger.audit.SecurityEventType;
 import com.abhi.dsaledger.auth.CurrentUser;
 import com.abhi.dsaledger.leaderboard.ScoreService;
 import com.abhi.dsaledger.problem.Problem;
@@ -33,9 +36,14 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/me")
 public class ProgressController {
 
+    /**
+     * {@code leetcodeVerified} is false until the user has shown the linked account is theirs; until then
+     * {@code leetcodeVerificationCode} is the code to put in that account's "About me" before
+     * {@code POST /api/me/leetcode/verify}.
+     */
     public record Profile(String username, String role, String leetcodeUsername, String syncStatus,
                           String syncError, Instant lastSyncedAt, int solved, String email, boolean emailVerified,
-                          boolean passwordChangeRequired) {
+                          boolean passwordChangeRequired, boolean leetcodeVerified, String leetcodeVerificationCode) {
     }
 
     public record SolvedView(String slug, String title, Problem.Difficulty difficulty, Instant solvedAt,
@@ -50,9 +58,11 @@ public class ProgressController {
     private final SolvedProblemRepository solved;
     private final ScoreService scores;
     private final LeetCodeSyncService sync;
+    private final SecurityAudit audit;
 
     public ProgressController(AppUserRepository users, ProblemRepository problems, SolvedProblemRepository solved,
-                              ScoreService scores, LeetCodeSyncService sync) {
+                              ScoreService scores, LeetCodeSyncService sync, SecurityAudit audit) {
+        this.audit = audit;
         this.users = users;
         this.problems = problems;
         this.solved = solved;
@@ -64,9 +74,11 @@ public class ProgressController {
     @Transactional(readOnly = true)
     public Profile me(@AuthenticationPrincipal Jwt jwt) {
         AppUser u = user(jwt);
+        LeetCodeSyncService.Ownership own = u.getLeetcodeUsername() == null
+            ? new LeetCodeSyncService.Ownership(false, null) : sync.ownership(u.getId());
         return new Profile(u.getUsername(), u.getRole().name(), u.getLeetcodeUsername(), u.getSyncStatus().name(),
             u.getSyncError(), u.getLastSyncedAt(), solved.countForUser(u.getId()), u.getEmail(), u.isEmailVerified(),
-            u.isPasswordChangeRequired());
+            u.isPasswordChangeRequired(), own.verified(), own.code());
     }
 
     @GetMapping("/solved")
@@ -105,10 +117,19 @@ public class ProgressController {
     @PutMapping("/leetcode")
     @Transactional
     public Profile linkLeetCode(@Valid @RequestBody LeetCodeLink body, @AuthenticationPrincipal Jwt jwt) {
-        AppUser u = user(jwt);
+        long id = CurrentUser.id(jwt);
         String name = body.username() == null || body.username().isBlank() ? null : body.username().trim();
-        u.setLeetcodeUsername(name);
+        sync.link(id, name);
+        audit.record(SecurityEventType.LEETCODE_LINKED, id, null,
+            name == null ? Map.of("unlinked", true) : Map.of("leetcodeUsername", name));
         return me(jwt);
+    }
+
+    /** Confirms the linked LeetCode account is the user's: 409 until its "About me" shows the code. */
+    @PostMapping("/leetcode/verify")
+    public Profile verifyLeetCode(@AuthenticationPrincipal Jwt jwt) {
+        sync.confirmOwnership(CurrentUser.id(jwt));
+        return users.findById(CurrentUser.id(jwt)).map(u -> me(jwt)).orElseThrow();
     }
 
     public record SyncQueued(long jobId, String status) {

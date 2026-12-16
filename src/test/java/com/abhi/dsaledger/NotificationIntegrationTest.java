@@ -8,13 +8,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.sql.Timestamp;
-import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
-import java.time.temporal.TemporalAdjusters;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -77,7 +75,7 @@ class NotificationIntegrationTest extends IntegrationTestBase {
     }
 
     private List<Map<String, Object>> rows(Learner l, NotificationType type) {
-        return jdbcForJobs.queryForList("SELECT * FROM notification WHERE user_id = ? AND type = ? ORDER BY id",
+        return jdbcForJobs.queryForList("SELECT * FROM notification WHERE user_id = ? AND type = ? AND channel = 'EMAIL' ORDER BY id",
             l.id(), type.name());
     }
 
@@ -99,6 +97,10 @@ class NotificationIntegrationTest extends IntegrationTestBase {
         mvc.perform(jsonBody(auth(put("/api/me/notification-settings"), l.token()),
                 Map.of("enabled", Map.of("PASSWORD_RESET", false))))
             .andExpect(status().isBadRequest());
+        // New-sign-in alerts are required: switching them off is what someone with a stolen password would do.
+        mvc.perform(jsonBody(auth(put("/api/me/notification-settings"), l.token()),
+                Map.of("enabled", Map.of("NEW_SIGN_IN", false))))
+            .andExpect(status().isBadRequest());
         mvc.perform(jsonBody(auth(put("/api/me/notification-settings"), l.token()),
                 Map.of("enabled", Map.of("NO_SUCH_KIND", true))))
             .andExpect(status().isBadRequest());
@@ -108,11 +110,11 @@ class NotificationIntegrationTest extends IntegrationTestBase {
             .andExpect(status().isBadRequest()); // offsets ignore daylight saving: region names only
 
         JsonNode updated = body(mvc.perform(jsonBody(auth(put("/api/me/notification-settings"), l.token()),
-                Map.of("timeZone", "Asia/Kolkata", "enabled", Map.of("WEEKLY_DIGEST", true, "NEW_SIGN_IN", false))))
+                Map.of("timeZone", "Asia/Kolkata", "enabled", Map.of("WEEKLY_DIGEST", true, "SYNC_FAILED", false))))
             .andExpect(status().isOk()));
         assertThat(updated.get("timeZone").asText()).isEqualTo("Asia/Kolkata");
         assertThat(find(updated.get("kinds"), "WEEKLY_DIGEST").get("enabled").asBoolean()).isTrue();
-        assertThat(find(updated.get("kinds"), "NEW_SIGN_IN").get("enabled").asBoolean()).isFalse();
+        assertThat(find(updated.get("kinds"), "SYNC_FAILED").get("enabled").asBoolean()).isFalse();
 
         mvc.perform(get("/api/me/notification-settings")).andExpect(status().isUnauthorized());
     }
@@ -122,9 +124,11 @@ class NotificationIntegrationTest extends IntegrationTestBase {
         Learner l = learner("notify-streak");
         ZoneId zone = ZoneId.of("Asia/Kolkata");
         optIn(l, zone.getId(), NotificationType.STREAK_REMINDER);
-        LocalDate today = LocalDate.now(zone);
+        // A fixed day, so the test never straddles midnight in Kolkata (18:30 UTC).
+        LocalDate today = LocalDate.of(2026, 11, 18);
         solve(l, today.minusDays(1).atTime(12, 0).atZone(zone).toInstant());
         Instant evening = today.atTime(20, 30).atZone(zone).toInstant();
+        CLOCK.pin(evening);
 
         scheduler.runAt(today.atTime(15, 30).atZone(zone).toInstant()); // not the reminder hour yet
         assertThat(rows(l, NotificationType.STREAK_REMINDER)).isEmpty();
@@ -141,7 +145,7 @@ class NotificationIntegrationTest extends IntegrationTestBase {
 
         // Solving today before the reminder goes out: it is skipped when sent.
         jdbcForJobs.update("DELETE FROM notification WHERE user_id = ? AND type = 'STREAK_REMINDER'", l.id());
-        solve(l, Instant.now());
+        solve(l, today.atTime(19, 0).atZone(zone).toInstant());
         scheduler.runAt(evening);
         sendQueuedEmails();
         assertThat(rows(l, NotificationType.STREAK_REMINDER)).singleElement()
@@ -156,10 +160,12 @@ class NotificationIntegrationTest extends IntegrationTestBase {
     void weeklyDigestSummarisesTheWeekAndItsUnsubscribeLinkTurnsItOff() throws Exception {
         Learner l = learner("notify-digest");
         optIn(l, "UTC", NotificationType.WEEKLY_DIGEST);
-        solve(l, Instant.now().minusSeconds(3600));
-        solve(l, Instant.now().minusSeconds(2 * 86400));
-        LocalDate monday = LocalDate.now(ZoneOffset.UTC).with(TemporalAdjusters.nextOrSame(DayOfWeek.MONDAY));
+        LocalDate monday = LocalDate.of(2026, 11, 23);
         Instant digestTime = monday.atTime(LocalTime.of(8, 15)).toInstant(ZoneOffset.UTC);
+        CLOCK.pin(digestTime);
+        solve(l, digestTime.minusSeconds(86400));
+        solve(l, digestTime.minusSeconds(2 * 86400));
+        solve(l, digestTime.minusSeconds(3600)); // today: counted in next week's digest, not this one
 
         scheduler.runAt(digestTime);
         scheduler.runAt(digestTime);
@@ -167,12 +173,12 @@ class NotificationIntegrationTest extends IntegrationTestBase {
         sendQueuedEmails();
         Mail digest = mail(l, "Your DSA Ledger week").get(0);
         assertThat(digest.subject()).isEqualTo("Your DSA Ledger week: 2 solves");
-        assertThat(digest.body()).contains("Solved this week: 2").contains("Solved in total:  2 of ")
+        assertThat(digest.body()).contains("Solved this week: 2").contains("Solved in total:  3 of ")
             .contains("Worth trying next:");
 
         String header = digest.headers().get("List-Unsubscribe");
         String token = header.substring(header.indexOf("token=") + 6, header.length() - 1);
-        assertThat(token).startsWith(l.id() + ".WEEKLY_DIGEST.");
+        assertThat(token).startsWith("v2." + l.id() + ".WEEKLY_DIGEST.");
         // A forged secret, or a kind that is always sent, does nothing.
         String forged = token.substring(0, token.length() - 4) + "0000";
         mvc.perform(post("/api/notifications/unsubscribe").param("token", forged)).andExpect(status().isBadRequest());

@@ -3,7 +3,7 @@ kind: PodDisruptionBudget
 metadata:
   name: dsa-ledger
 spec:
-  minAvailable: 1
+  maxUnavailable: 1 # at most one pod drained at a time, however far the HPA has scaled
   selector:
     matchLabels:
       app.kubernetes.io/component: api

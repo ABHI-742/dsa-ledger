@@ -355,6 +355,28 @@ public class LectureService {
         return answer;
     }
 
+    /**
+     * Answers without the model, for a caller who may not use it now (the daily budget is spent): a cached model
+     * answer if there is one (it costs nothing), else the extractive answer marked with {@code reason}.
+     */
+    public Answer askWithoutModel(String question, Long lectureId, Integer topK, String reason) {
+        int k = checkQuestion(question, lectureId, topK);
+        Optional<Answer> hit = cache.answerKey("oneshot", PROMPT_VERSION, normalisedQuestion(question),
+                String.valueOf(lectureId), String.valueOf(k), retrievalMode(), embeddings.name(), llm.name(),
+                retriever.reranker().name(), String.valueOf(minConfidence))
+            .flatMap(cache::findAnswer);
+        if (hit.isPresent()) {
+            return hit.get();
+        }
+        List<Source> sources = search(question, lectureId, k);
+        if (sources.isEmpty()) {
+            return new Answer(NO_MATCH, "empty", retrievalMode(), llm.name(), List.of());
+        }
+        meters.counter("dsaledger.rag.llm_fallbacks", "reason", reason).increment();
+        return check(new Answer(extractive(question, sources), "extractive", retrievalMode(), llm.name(), sources,
+            List.of(), false, reason, false));
+    }
+
     static final String NO_MATCH = "No indexed lecture passage matches this question.";
     static final String NOT_COVERED = "The lectures do not seem to cover this: the closest passages found are listed, "
         + "but none of them looks like an answer.";

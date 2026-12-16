@@ -11,6 +11,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -22,6 +23,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.DisposableBean;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
 /**
@@ -30,11 +32,17 @@ import org.springframework.stereotype.Component;
  *
  * <p>Outcome of a run: success, DONE. {@link Job.PermanentFailure} or last attempt used, DEAD (and
  * the handler's onDead). Any other exception, back to QUEUED after an exponential backoff with jitter.
- * On shutdown it stops claiming and waits briefly for running jobs; anything still running is picked up
- * by another instance when its lease expires.
+ * While a job runs its lease is renewed every third of the lease, so only a dead worker's jobs move elsewhere.
+ *
+ * <p>Shutdown: the worker is a {@link SmartLifecycle} that stops before the web server begins its graceful drain.
+ * It stops claiming, waits up to {@link #SHUTDOWN_WAIT} for running jobs, and returns any still running to the
+ * queue (without using up their attempt), so another instance picks them up at once rather than after the lease.
  */
 @Component
-public class JobWorker implements DisposableBean {
+public class JobWorker implements SmartLifecycle, DisposableBean {
+
+    static final Duration SHUTDOWN_WAIT = Duration.ofSeconds(15);
+    private static final Duration GAUGE_REFRESH = Duration.ofSeconds(15);
 
     private static final Logger log = LoggerFactory.getLogger(JobWorker.class);
 
@@ -48,6 +56,10 @@ public class JobWorker implements DisposableBean {
     private final AtomicBoolean stopping = new AtomicBoolean();
     private final String workerId;
     private volatile long lastReap;
+    private volatile long lastHeartbeat;
+    private volatile boolean running;
+    private final AtomicReference<Map<String, Long>> liveCounts = new AtomicReference<>(Map.of());
+    private volatile long countsAt;
 
     public JobWorker(JobQueue queue, List<JobHandler> handlers, MeterRegistry meters, DsaLedgerProperties props) {
         this.queue = queue;
@@ -57,10 +69,23 @@ public class JobWorker implements DisposableBean {
         this.backoff = new Backoff(config.backoffBase(), config.backoffMax(), () -> ThreadLocalRandom.current().nextDouble());
         this.slots = new Semaphore(config.concurrency());
         this.workerId = ManagementFactory.getRuntimeMXBean().getName() + "/" + UUID.randomUUID().toString().substring(0, 8);
+        // One small query per refresh shared by the three gauges, not a full-table count per gauge per scrape.
         for (String status : List.of("QUEUED", "RUNNING", "DEAD")) {
-            Gauge.builder("dsaledger.jobs", queue, q -> q.countsByStatus().getOrDefault(status, 0L))
-                .tag("status", status).register(meters);
+            Gauge.builder("dsaledger.jobs", this, w -> w.liveCount(status)).tag("status", status).register(meters);
         }
+    }
+
+    private double liveCount(String status) {
+        long now = System.currentTimeMillis();
+        if (now - countsAt > GAUGE_REFRESH.toMillis()) {
+            countsAt = now;
+            try {
+                liveCounts.set(queue.liveCounts());
+            } catch (RuntimeException e) {
+                log.debug("Could not count jobs: {}", e.getMessage());
+            }
+        }
+        return liveCounts.get().getOrDefault(status, 0L);
     }
 
     /** Called by {@link JobPoller} on a fixed delay: claims as many jobs as there are free slots. */
@@ -69,6 +94,7 @@ public class JobWorker implements DisposableBean {
             return;
         }
         reapIfDue();
+        heartbeatIfDue();
         int free = slots.availablePermits();
         if (free == 0) {
             return;
@@ -100,6 +126,14 @@ public class JobWorker implements DisposableBean {
             }
         }
         return n;
+    }
+
+    /** Claims and runs job {@code id} on the calling thread if it is due; false if it was not (yet) claimable. */
+    public boolean runOne(long id) {
+        return queue.claimOne(workerId, id, config.lease()).map(job -> {
+            run(job);
+            return true;
+        }).orElse(false);
     }
 
     void run(Job job) {
@@ -152,6 +186,56 @@ public class JobWorker implements DisposableBean {
         }
     }
 
+    private void heartbeatIfDue() {
+        long now = System.currentTimeMillis();
+        if (now - lastHeartbeat < config.lease().toMillis() / 3 || slots.availablePermits() == config.concurrency()) {
+            return;
+        }
+        lastHeartbeat = now;
+        try {
+            queue.extendLeases(workerId, config.lease());
+        } catch (RuntimeException e) {
+            log.warn("Could not extend job leases: {}", e.getMessage());
+        }
+    }
+
+    @Override
+    public void start() {
+        running = true;
+    }
+
+    @Override
+    public boolean isRunning() {
+        return running;
+    }
+
+    /** Stops first (highest phase): the web server's graceful shutdown runs after this returns. */
+    @Override
+    public int getPhase() {
+        return Integer.MAX_VALUE;
+    }
+
+    @Override
+    public void stop() {
+        if (!running) {
+            return;
+        }
+        running = false;
+        stopping.set(true);
+        executor.shutdown();
+        try {
+            if (!executor.awaitTermination(SHUTDOWN_WAIT.toMillis(), TimeUnit.MILLISECONDS)) {
+                int released = queue.release(workerId);
+                log.warn("Returned {} unfinished job(s) to the queue at shutdown", released);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            queue.release(workerId);
+        } catch (RuntimeException e) {
+            log.warn("Could not release jobs at shutdown; their leases will expire: {}", e.getMessage());
+        }
+    }
+
     private void safeOnDead(JobHandler handler, Job job, String error) {
         try {
             handler.onDead(job.payload(), error);
@@ -161,11 +245,9 @@ public class JobWorker implements DisposableBean {
     }
 
     @Override
-    public void destroy() throws InterruptedException {
+    public void destroy() {
+        stop(); // when the context is closed without the lifecycle stop (a failed startup, say)
         stopping.set(true);
-        executor.shutdown();
-        if (!executor.awaitTermination(20, TimeUnit.SECONDS)) {
-            log.warn("Jobs still running at shutdown; their leases will expire and another instance will retry them");
-        }
+        executor.shutdownNow();
     }
 }

@@ -12,7 +12,14 @@ data:
   JOBS_CONCURRENCY: "4"
   LEETCODE_SYNC_ENABLED: "true"
   LLM_PROVIDER: none
-  TRACING_SAMPLE_PROBABILITY: "0.1"
+  # Sample everything here and let the OpenTelemetry collector keep all errors and slow traces plus 10% of the
+  # rest (tail sampling); a flat 10% here would drop 90% of the traces that matter.
+  TRACING_SAMPLE_PROBABILITY: "1.0"
+  # Health and metrics on their own port, which only the kubelet and Prometheus can reach.
+  MANAGEMENT_SERVER_PORT: "8081"
+  # Migrations run in migrate-job.yaml before each rollout, never inside a serving pod's startup.
+  SPRING_FLYWAY_ENABLED: "false"
+  LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs # JSON log lines (Elastic Common Schema)
   MANAGEMENT_OTLP_TRACING_ENDPOINT: http://otel-collector.observability:4318/v1/traces
   # Account emails (password reset, verification). SMTP_USERNAME / SMTP_PASSWORD come from the Secret.
   JWT_ISSUER: https://dsa-ledger.example.com

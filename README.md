@@ -39,10 +39,12 @@ Transcripts are supplied by whoever adds the lecture; the app does not download 
 
 `deploy/k8s` is a kustomize base:
 
-- A Deployment: 2 replicas, rolling updates that never drop capacity, startup/liveness/readiness probes on the Actuator health groups, non-root, read-only root filesystem with a `/tmp` emptyDir for ONNX Runtime's native library, all capabilities dropped, restricted Pod Security, graceful shutdown.
-- A Service, a CPU-based HorizontalPodAutoscaler (2 to 6 replicas) and a PodDisruptionBudget.
+- A Deployment: replicas owned by the autoscaler, rolling updates that never drop capacity, spread across zones and nodes, startup/liveness/readiness probes on a separate management port (8081, with metrics), non-root (uid 10001), read-only root filesystem with a `/tmp` emptyDir for ONNX Runtime's native library, all capabilities dropped, restricted Pod Security, a 60 s graceful shutdown in which the job worker stops claiming and finishes or hands back its jobs. Memory request equals the limit, and the heap is 55% of it.
+- A Service, a CPU-based HorizontalPodAutoscaler (2 to 6 replicas), a PodDisruptionBudget and a NetworkPolicy (ingress controller and Prometheus in; DNS, the database, Redis, SMTP, tracing and HTTPS out, never the cloud metadata address).
+- `migrate-job.yaml`: Flyway runs once per release as a Job (`java ... migrate`) with a short lock timeout, before the new pods start; the pods themselves do not migrate.
+- `monitoring/`: a ServiceMonitor and 15 PrometheusRule alerts (5xx rate, latency, pool starvation, job backlog and dead jobs, failing email, an open LLM circuit, sync outages, refresh-token reuse, forged Redis session entries, lockout spikes, ungrounded answers, heap, restarts), for clusters with the Prometheus Operator.
 
-PostgreSQL with pgvector and Redis are expected as managed services. Create the secret described in `secret.example.yaml`, set the image and endpoints, then run `kubectl apply -k deploy/k8s`.
+PostgreSQL with pgvector and Redis are expected as managed services. Create the two secrets described in `secret.example.yaml` (app settings, and the JWT signing keys mounted as a file), set the image digest that CI printed (`kustomize edit set image ...@sha256:...`), run the migration Job, then `kubectl apply -k deploy/k8s` (and `-k deploy/k8s/monitoring`).
 
 ## Features
 
@@ -53,11 +55,16 @@ PostgreSQL with pgvector and Redis are expected as managed services. Create the 
 - **Insights.** Per learner: solved counts, coverage per topic, the three weakest topics, streaks (in the learner's time zone), five suggested next problems from the weak topics, and lectures tagged with them. With an LLM configured, `?narrative=true` adds a short coaching paragraph.
 - **Lecture Q&A (hybrid RAG)** and the **assistant with tools**: see the [next section](#lecture-qa-and-the-assistant).
 - **Accounts.** 15-minute RS256 JWT access tokens (key rotation by `kid`, public keys at `/.well-known/jwks.json`) and rotating refresh tokens with reuse detection. Sessions end after 14 idle days or 30 days from login; users list their sessions and end any of them. Optional email for verification and password reset. Passwords: bcrypt by default (Argon2, PBKDF2, scrypt selectable, upgraded at the next login), a policy with a blocklist, and a breached-password check. Per-account login backoff. An append-only audit log of account and staff actions.
+- **Spaced repetition.** Record attempts (outcome, minutes, how hard it felt from 1 to 4). Every first solve, by hand or sync, schedules a review for the next day in the learner's time zone; each review reschedules it SM-2 style. See what is due, retention per topic, and keep private notes per problem (never sent to a model). An opt-in evening email lists what is due; the assistant can read the queue (`get_my_reviews`).
+- **Cohort assignments.** A cohort's owner sets problems with a deadline; members are told, see their own progress (solves count, synced ones too, including those from before the assignment), and are reminded a day before if work is left. The owner sees everyone's progress. Owners can delete a cohort; the last member out removes it.
+- **In-app inbox.** Security, activity and lecture notices also land in an inbox with unread counts, read marks and paging; account links stay email only.
+- **AI budgets.** Every model call is charged to the user who asked, per day, model and purpose, with configurable per-model prices. Each role has a daily token budget (admins can set one user's); past it, answers quote lecture passages until midnight UTC and the user gets one inbox notice. Users see their own usage; admins see everyone's (`usage:read`).
 - **Notifications by email.** One service sends every email: account links; security alerts (a sign-in from a new browser, a lockout, a stolen session, an email change, sent to the old address); LeetCode sync failures and new solves; "lecture ready" or "indexing failed" to the staff member who added it; and opt-in evening streak reminders and a Monday digest, both in the learner's time zone. Each is queued in the transaction of the event that caused it and sent by a background job with retries; users choose which kinds they get, unsubscribe in one click (RFC 8058), and see what was sent and why anything was skipped. Account and security messages are always sent.
 - **Roles.** USER, MODERATOR (manages problems, lectures and their jobs) and ADMIN (also roles and the audit log). Each staff endpoint checks a permission such as `problems:write`, read from the user's current role in the database; a test fails if an admin endpoint ships without one.
 - **Abuse protection.** Rate limits per IP on credential endpoints, per user on questions and every other write, tighter route limits on costly endpoints such as import, ingest and sync, and a per-IP limit on rejected access tokens that cuts a client off before its tokens are even checked (429 with `Retry-After`). `X-Forwarded-For` is honored only from trusted proxies. Request bodies are capped at 1 MB (8 MB for admin uploads). Links must be `http(s)`, checked on input, in the database and in the page.
 - **Browser security.** A strict Content-Security-Policy (no inline script), HSTS on HTTPS, `Referrer-Policy: no-referrer`, a Permissions-Policy, same-origin opener and resource policies. The web page keeps the refresh token in an httpOnly cookie and the access token in memory only. CORS is off unless `CORS_ALLOWED_ORIGINS` lists a frontend's origin, and never with credentials.
-- **Idempotency keys.** Any authenticated POST accepts `Idempotency-Key`; a retried request gets the first response back instead of creating a second cohort or lecture.
+- **Idempotency keys.** Any authenticated POST accepts `Idempotency-Key`; a retried request gets the first response back (with its `Location` and `Retry-After`) instead of creating a second cohort or lecture. Responses that carry tokens are never stored.
+- **HTTP details.** Accepted jobs return `Location: /api/jobs/{id}`; the public catalog, topics and leaderboards answer conditional GETs (ETag, 304) with `Vary: Authorization`; logs page with a `before` cursor; requests refused by the firewall also get a problem+json body; the OpenAPI document describes bearer auth and the error body.
 - **Ops.** Liveness and readiness probes; Prometheus metrics for HTTP, jobs, sync, auth, rate limits, leaderboard fallbacks, circuit breakers, notifications, LLM calls and tokens, tool calls, retrieval quality, answer confidence, citations and groundedness, caches and indexing; OpenTelemetry traces over OTLP (Jaeger in Compose); request IDs in headers, logs and error bodies; RFC 9457 problem-detail errors; Kubernetes manifests; k6 load-test scripts.
 - **Web page.** A dependency-free HTML/JS page at `/` covers the features above. OpenAPI docs are at `/swagger-ui.html`.
 
@@ -166,7 +173,7 @@ It separates faithful from invented answers completely, and misses contradiction
 
 ## Tests
 
-`./mvnw verify` runs 267 tests in 55 classes, in 77 s on the machine below, including starting the PostgreSQL and Redis containers. No real external API is called.
+`./mvnw verify` runs 296 tests in 64 classes, including starting the PostgreSQL and Redis containers. No real external API is called.
 
 - **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); the cross-encoder (scores match the model card's reference within 0.05); Reciprocal Rank Fusion; reranking (the best candidates reordered, the top k kept); confidence levels; citation parsing; groundedness of single claims; the hashing embedder; insights rules (streak days in the learner's time zone); extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the LeetCode circuit breaker (opens on outages, not on unknown users); which links count as safe (`javascript:`, `data:`, user info, hidden whitespace refused). The LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses, including tool calls, tool results, stop reasons and token usage; the LLM wrapper's metrics and circuit breaker; the cache encodings.
 - **Integration (Testcontainers: `pgvector/pgvector:pg16`, `redis:7-alpine`),** with the real Flyway migrations and seed:
@@ -218,7 +225,9 @@ All optional environment variables:
 | Variable | Default | Effect |
 |---|---|---|
 | **Database** | | |
-| `DB_URL`, `DB_USER`, `DB_PASSWORD` | local `dsaledger` database | PostgreSQL with pgvector; Flyway migrates it at startup |
+| `DB_URL`, `DB_USER`, `DB_PASSWORD` | local `dsaledger` database | PostgreSQL with pgvector; Flyway migrates it at startup (`SPRING_FLYWAY_ENABLED=false` when a migration Job does it). Startup fails if the development password is used against a non-local host |
+| `MIGRATION_LOCK_TIMEOUT` | `10s` | For `java ... migrate`: how long a migration waits for a table lock before failing, instead of queueing every request behind it |
+| `REDIS_PASSWORD`, `REDIS_SSL` | unset, `false` | Redis authentication and TLS |
 | `DB_POOL_SIZE`, `DB_CONNECTION_TIMEOUT_MS` | `10`, `5000` | Connections per replica, and how long a request waits for one before it gets 503 |
 | `DB_STATEMENT_TIMEOUT` | `30s` | Postgres cancels longer statements (the request gets 503); migrations run without it |
 | **Lectures and AI** | | |
@@ -231,12 +240,16 @@ All optional environment variables:
 | `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | | Model and key are required when a provider is set |
 | `LLM_TOOLS` | `true` | Send tools to the provider; `false` for an OpenAI-compatible server without tool support |
 | `LLM_PROMPT_CACHE` | `true` | Anthropic: mark the system prompt and tools cacheable |
+| `AI_BUDGET_ENABLED` | `true` | Enforce daily model budgets (usage is recorded either way) |
+| `AI_BUDGET_USER_TOKENS`, `AI_BUDGET_MODERATOR_TOKENS`, `AI_BUDGET_ADMIN_TOKENS` | `200000`, `1000000`, `1000000` | Daily input + output tokens per role; prices per model under `dsaledger.ai-budget.prices` |
 | `AGENT_ENABLED` | `true` | Answer with the tool loop when the LLM supports tools; `false` keeps one retrieval and one call |
 | `AGENT_TIME_BUDGET` | `PT30S` | No further model call starts after this; the worst case is this plus one LLM timeout (30 s) |
 | `RAG_CACHE_ENABLED`, `RAG_ANSWER_CACHE_TTL` | `true`, `PT1H` | Redis caches for question embeddings and answers (`PT0S` turns answer caching off) |
 | **Jobs and sync** | | |
 | `JOBS_ENABLED`, `JOBS_CONCURRENCY` | `true`, `4` | Job worker on or off (for an API-only replica), and jobs per replica |
-| `LEETCODE_SYNC_ENABLED` | `false` | Queue a sync for every linked user every 6 h |
+| `LEETCODE_SYNC_ENABLED` | `false` | Queue a sync for every verified linked user every 6 h |
+| `LEETCODE_REQUIRE_OWNERSHIP` | `true` | Sync only LeetCode accounts whose "About me" carried the user's link code once |
+| `SCHEDULING_ENABLED` | `true` | All scheduled tasks on this replica (reminders, purges, reconciles); off for a replica that only serves requests |
 | **Tokens and sessions** | | |
 | `JWT_SIGNING_KEYS` or `JWT_SIGNING_KEYS_FILE` | unset | JWK Set of private RSA signing keys (2048 bits or more, each with a `kid`); `java -jar app.jar generate-signing-key` prints one. Required unless `JWT_ALLOW_GENERATED_KEY` is set |
 | `JWT_ACTIVE_KEY_ID` | first key | Key that signs new tokens; the others still verify (rotation) |
@@ -256,7 +269,7 @@ All optional environment variables:
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_AUTH`, `SMTP_STARTTLS` | unset, `587`, ..., `true`, `true` | SMTP server for `MAIL_PROVIDER=smtp` |
 | `APP_BASE_URL` | `http://localhost:8080` | Public URL that links in emails point to |
 | `AUDIT_RETENTION` | `P365D` | How long security events are kept |
-| `NOTIFICATION_SCHEDULES_ENABLED` | `true` | Hourly check for streak reminders (20:00 local) and Monday digests (08:00 local); both are opt-in per user |
+| `NOTIFICATION_SCHEDULES_ENABLED` | `true` | Hourly check for streak and review reminders (20:00 local), Monday digests (08:00 local), all opt-in, and assignment deadlines a day ahead; a run missed by up to 3 hours is caught up |
 | `NOTIFICATION_RETENTION` | `P90D` | How long the notification log is kept |
 | **HTTP and abuse protection** | | |
 | `RATE_LIMIT_ENABLED` | `true` | Login, register and password endpoints 10/min per IP; refresh 60/min per IP; questions 30/min per user; other writes 120/min per user; rejected access tokens 30/min per IP; route limits in `dsaledger.rate-limit.routes` |
@@ -283,10 +296,18 @@ All optional environment variables:
 | `PUT /api/me/email` | user | Set a new email (needs the current password); a confirmation link is mailed to it |
 | `GET /api/me/sessions`, `DELETE /api/me/sessions/{id}`, `DELETE /api/me/sessions[?all=true]` | user | List sessions; end one; end all others, or all including this one |
 | `GET /api/me/security-events` | user | My account activity (logins, password and session changes) |
-| `GET/PUT /api/me/notification-settings`, `GET /api/me/notifications` | user | Which emails I get and my time zone; what was sent to me and why anything was skipped |
+| `GET/PUT /api/me/notification-settings`, `GET /api/me/notifications?before=` | user | Which emails I get and my time zone; what was sent to me and why anything was skipped |
+| `GET /api/me/inbox?before=&unread=`, `GET /api/me/inbox/unread-count`, `POST /api/me/inbox/{id}/read`, `POST /api/me/inbox/read-all` | user | In-app inbox |
+| `POST /api/me/attempts`, `GET /api/me/attempts?slug=&before=` | user | Record an attempt (`slug`, `outcome`, `minutes`, `rating` 1-4); a review reschedules its card |
+| `GET /api/me/reviews`, `GET /api/me/reviews/summary` | user | Problems due for review; due counts and retention per topic |
+| `GET/PUT/DELETE /api/me/notes/{slug}` | user | Private notes on a problem |
+| `GET /api/me/llm-usage` | user | My model use by day and today's budget |
+| `POST /api/me/leetcode/verify` | user | Prove the linked LeetCode account is mine (the code from my profile in its "About me") before syncs run |
+| `POST /api/auth/email/revert` | anyone with the link | Undo an email change from the link sent to the old address (7 days); ends every session |
 | `POST /api/notifications/unsubscribe?token=` | anyone with the link | Turn off the kind of email the link names (one-click unsubscribe) |
 | `GET /api/jobs/{id}` | owner, or staff | Job status and result |
-| `POST /api/cohorts`, `POST /api/cohorts/join`, `GET /api/cohorts`, `GET /api/cohorts/{id}/leaderboard`, `DELETE /api/cohorts/{id}/members/me` | user | Cohorts |
+| `POST /api/cohorts`, `POST /api/cohorts/join`, `GET /api/cohorts`, `GET /api/cohorts/{id}/leaderboard`, `DELETE /api/cohorts/{id}/members/me`, `DELETE /api/cohorts/{id}` (owner) | user | Cohorts |
+| `POST/GET /api/cohorts/{id}/assignments`, `GET .../assignments/{aid}/progress`, `DELETE .../assignments/{aid}` | owner sets and sees all; members see their own | Assignments with deadlines |
 | `GET /api/lectures` | anyone | Lectures with status, embedding model and chunk count |
 | `POST /api/lectures/ask` | user | Ask (`question`, optional `lectureId`, `topK`). Returns `answer`, `mode` (agent, generated, extractive, empty), `sources`, `toolCalls`, `cached`, `fallback`, `truncated` |
 | `POST /api/admin/problems/import`, `DELETE /api/admin/problems/{slug}` | moderator, admin (`problems:write`) | Catalog admin |
@@ -295,6 +316,8 @@ All optional environment variables:
 | `PUT /api/admin/users/{id}/role` | admin (`users:manage`) | Set the role to USER, MODERATOR or ADMIN (takes effect on the next request; the last admin stays) |
 | `GET /api/admin/security-events?userId=&type=` | admin (`audit:read`) | Security audit log, including staff actions |
 | `GET /api/admin/notifications?userId=&status=` | admin (`audit:read`) | Notification delivery log |
+| `GET /api/admin/llm-usage?days=` | admin (`usage:read`) | Model use and cost per user |
+| `PUT /api/admin/users/{id}/llm-budget` | admin (`users:manage`) | Set a user's daily token budget (`null` for the role default); audited |
 
 ## Tech stack
 
@@ -307,15 +330,15 @@ Java 21 (virtual threads), Spring Boot 3.4 (Web, Data JPA, JDBC, Security with t
 - **The LeetCode client has only been run against canned responses,** not leetcode.com. LeetCode's GraphQL schema is unofficial and can change, its recent list is capped at 20 accepted submissions, and only problems in the catalog are counted.
 - **The assistant has only been run against a scripted model** and canned provider replies, not a real LLM, so its answer quality is unmeasured. Retrieval is evaluated on a small corpus (6 lectures, 33 answerable and 16 unanswerable questions). The groundedness check is tested on hand-written answers, not a model's, and cannot catch contradictions. Extractive answers are quoted sentences, not explanations.
 - **Data leaves the server when a provider is set.** With `LLM_PROVIDER` set, the question, retrieved passages and (through tools) the asker's progress report go to that provider; with `EMBEDDING_PROVIDER=openai`, questions and transcript chunks do. The defaults keep everything local.
-- **No cost accounting or per-user token budget.** Tokens are counted per provider but not priced, and a user is limited only by the 30 questions/min rate limit, while each question can make up to 5 model calls.
+- **Budgets are checked before an answer, not during it.** A user just under the budget can still start an answer that takes up to 5 model calls, so a day's use can end slightly over. Prices are whatever is configured; nothing fetches them from the provider.
 - **Lectures added before transcripts were stored** (the first release) cannot be re-indexed with a new model; until uploaded again they are found through full-text search only, since vector search compares only chunks embedded with the current model.
 - **Security gaps:**
   - Signing keys sit in an environment variable or file, not in a KMS or HSM, so anyone who can read the pod's secrets can mint tokens. Key rotation is manual (three deploys).
   - There is no multi-factor login. Password reset depends on email, so whoever controls the user's mailbox can reset the password; the user gets a notice and the audit log records it.
   - The breached-password check needs outbound HTTPS to api.pwnedpasswords.com; without it, sign-ups fall back to the local rules and a metric counts the misses.
   - An XSS bug that got past the Content-Security-Policy could still use the in-memory access token while the page is open (at most 15 minutes per token), though not the refresh token.
-  - Prometheus, health and Swagger UI are public on the main port and belong behind a private network; Swagger's policy allows inline styles, which its rendering needs.
-- **Supply chain and operations:** base images and the Kubernetes image are not pinned by digest; there is no NetworkPolicy; CI runs no image or dependency vulnerability scan; there are no alert rules for the metrics (refresh-token reuse, lockouts, an open LLM circuit, dead jobs).
+  - Outside Kubernetes, Prometheus and health share the main port unless `MANAGEMENT_SERVER_PORT` is set (the manifests set 8081). Swagger UI is public, and its policy allows inline styles, which its rendering needs.
+- **Supply chain and operations:** the Dockerfile's base images are pinned by tag, not digest (Dependabot proposes updates); the alert rules and NetworkPolicy have been checked by `promtool` and rendering in CI, not run against a cluster; the NetworkPolicy's address ranges are placeholders for your managed services.
 - **Rate limits fall back to per-replica memory when Redis is down,** so during an outage the effective limit is the configured limit times the replica count.
 - **Insights load the whole catalog per request:** fine for hundreds of problems, not for tens of thousands.
 - **Notifications are email only,** plain text, in English. There is no in-app inbox, push or SMS, bounces and complaints are not processed, and delivery is at least once (a crash right after sending can repeat an email). The new-browser alert compares User-Agent strings, so a browser update counts as a new browser.

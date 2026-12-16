@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: dsa-ledger
 spec:
-  replicas: 2
+  # No replicas here: the HPA owns the count (2 to 6), and a value here would reset it on every apply.
   revisionHistoryLimit: 5
   strategy:
     type: RollingUpdate
@@ -20,11 +20,11 @@ spec:
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/path: /actuator/prometheus
-        prometheus.io/port: "8080"
+        prometheus.io/port: "8081"
     spec:
-      # Spring drains in-flight requests (server.shutdown=graceful, 30 s phase) and the job worker waits up to
-      # 20 s; anything left is retried elsewhere when its lease expires.
-      terminationGracePeriodSeconds: 45
+      # preStop 5 s, then the job worker stops claiming and hands back what it cannot finish in 15 s, then
+      # Spring drains in-flight requests (server.shutdown=graceful, 30 s phase): 50 s, inside the 60 s grace.
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -34,6 +34,12 @@ spec:
           type: RuntimeDefault
       topologySpreadConstraints:
         - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: api
+        - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
@@ -42,36 +48,48 @@ spec:
       containers:
         - name: app
           image: dsa-ledger
+          imagePullPolicy: IfNotPresent # images are deployed by digest
           ports:
             - name: http
               containerPort: 8080
+            - name: mgmt # health and metrics only; the Service does not expose it
+              containerPort: 8081
           envFrom:
             - configMapRef:
                 name: dsa-ledger
             - secretRef:
                 name: dsa-ledger
           env:
-            # 60% for the heap: the two ONNX models (embedder and reranker) and their buffers live outside it.
+            # 55% for the heap: the two ONNX models (embedder and reranker) and their buffers live outside it.
+            # ActiveProcessorCount: with no CPU limit the JVM would size its GC and pools from the node's cores.
             - name: JAVA_TOOL_OPTIONS
-              value: -XX:MaxRAMPercentage=60 -Djava.io.tmpdir=/tmp
+              value: >-
+                -XX:MaxRAMPercentage=55 -XX:MaxMetaspaceSize=256m -XX:ReservedCodeCacheSize=128m
+                -XX:ActiveProcessorCount=2 -XX:+ExitOnOutOfMemoryError -Djava.io.tmpdir=/tmp
+            # Read from a mounted file, not an environment variable (which shows in /proc and crash dumps).
+            - name: JWT_SIGNING_KEYS_FILE
+              value: /etc/dsa-ledger/jwt/keys.json
           resources:
             requests:
               cpu: 500m
-              memory: 1Gi
+              memory: 1536Mi # equal to the limit, so the scheduler never overcommits memory
             limits:
               memory: 1536Mi # no CPU limit: throttling hurts latency more than it protects neighbours
           startupProbe:
-            httpGet: { path: /actuator/health/liveness, port: http }
+            httpGet: { path: /actuator/health/liveness, port: mgmt }
             periodSeconds: 5
-            failureThreshold: 36 # up to 3 minutes for migrations and model load
+            timeoutSeconds: 3
+            failureThreshold: 36 # up to 3 minutes for model load (migrations run in their own Job)
           livenessProbe:
-            httpGet: { path: /actuator/health/liveness, port: http }
+            httpGet: { path: /actuator/health/liveness, port: mgmt }
             periodSeconds: 10
+            timeoutSeconds: 3
             failureThreshold: 3
           readinessProbe:
-            httpGet: { path: /actuator/health/readiness, port: http }
+            httpGet: { path: /actuator/health/readiness, port: mgmt }
             periodSeconds: 5
-            failureThreshold: 2
+            timeoutSeconds: 2
+            failureThreshold: 3
           lifecycle:
             preStop:
               # Give the Service endpoints time to drop this pod before Spring stops accepting connections.
@@ -85,7 +103,17 @@ spec:
           volumeMounts:
             - name: tmp # ONNX Runtime unpacks its native library here; Tomcat writes temp files here
               mountPath: /tmp
+            - name: jwt
+              mountPath: /etc/dsa-ledger/jwt
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
+        - name: jwt
+          secret:
+            secretName: dsa-ledger-jwt
+            defaultMode: 0440 # group-readable: fsGroup 10001 is the app
+            items:
+              - key: JWT_SIGNING_KEYS
+                path: keys.json

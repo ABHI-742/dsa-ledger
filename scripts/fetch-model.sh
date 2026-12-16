@@ -20,7 +20,7 @@ fetch() { # dir url file sha
   echo "$1/$3: downloaded, hash OK"
 }
 
-EMBEDDER=https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main
+EMBEDDER=https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41
 fetch "$ROOT/all-MiniLM-L6-v2" "$EMBEDDER/onnx/model.onnx" model.onnx \
   6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452
 fetch "$ROOT/all-MiniLM-L6-v2" "$EMBEDDER/tokenizer.json" tokenizer.json \

@@ -97,6 +97,11 @@
         <input name="currentPassword" type="password" placeholder="Current password" required autocomplete="current-password">
         <button>Set email</button>
       </form>
+      <h3>Inbox <span id="inbox-unread"></span></h3>
+      <ul id="inbox-list"></ul>
+      <div class="row"><button type="button" id="inbox-read-all">Mark all read</button></div>
+      <h3>AI answers today</h3>
+      <p id="llm-usage"></p>
       <h3>Sessions</h3>
       <ul id="session-list"></ul>
       <div class="row"><button type="button" id="end-others">Log out other devices</button>

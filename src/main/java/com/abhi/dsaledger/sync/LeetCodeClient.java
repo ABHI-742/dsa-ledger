@@ -11,6 +11,11 @@ public interface LeetCodeClient {
 
     List<AcceptedSubmission> recentAccepted(String username, int limit);
 
+    /** The "About me" text of a public profile; empty when the user does not exist or the source has no profiles. */
+    default java.util.Optional<String> aboutMe(String username) {
+        return java.util.Optional.empty();
+    }
+
     /**
      * {@code retryable} separates "try again later" (network, HTTP 5xx/429, circuit open) from answers that
      * will not change on retry (LeetCode says the user does not exist). Only retryable failures count towards

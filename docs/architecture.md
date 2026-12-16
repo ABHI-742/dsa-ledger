@@ -782,6 +782,21 @@ Flyway owns the schema; JPA validates against it.
 | V13 | SHA-256 of each chunk's text, for vector reuse |
 | V14 | `rag_index_version`, the answer-cache version raised with every index change |
 | V15 | Notifications (the delivery log, with unique dedupe and pending-collapse keys), preferences, each user's time zone and unsubscribe secret |
+| V16 | Account hardening: the previous email and how long it can undo a change, `REVERT_EMAIL` tokens, one link token per notification (so a re-sent email reuses its link), LeetCode link codes and verification (existing links count as verified), an index on `cohort_member(user_id)` |
+| V17 | Idempotency keys remember the response headers a replay must repeat (`Location`, `Retry-After`, `ETag`) |
+| V18 | The in-app channel: `notification.channel` may be `IN_APP`, with `body`, `read_at` and partial indexes for the inbox and unread count; `llm_usage` per user, day, model and purpose; per-user daily token budgets |
+| V19 | Spaced repetition (`attempt`, `problem_note`, `review_card`, and a trigger that gives every new solve a card due the next day in the learner's zone) and cohort assignments |
+
+Every migration from V16 on starts with `SET lock_timeout = '5s'`: a migration that cannot get its table lock fails and is retried with the next deploy, instead of queueing every request on that table behind it. In Kubernetes, migrations run once per release in `migrate-job.yaml` (`java ... migrate`, with `MIGRATION_LOCK_TIMEOUT`), before the new pods start; the pods run with `SPRING_FLYWAY_ENABLED=false`.
+
+---
+
+## 9b. Practice features added in this release
+
+- **Spaced repetition** (`review` package). A database trigger on `solved_problem` gives each first solve a `review_card` due the next day, so solves from the page, a LeetCode sync or an import are all covered. `POST /api/me/attempts` records an attempt; on a problem with a card it is a review and `ReviewSchedule` (SM-2: ratings 1 to 4, ease from 1.3, intervals 1, 3, then times the ease, capped at a year) moves the due date. Due dates are days in the learner's time zone. Notes are stored per user and problem and are never given to the assistant; its `get_my_reviews` tool reads only the queue and retention.
+- **Cohort assignments** (`AssignmentController`). The owner sets problems and a deadline; completion is a join against `solved_problem`, so nothing has to be updated when someone solves. The hourly notification run sends `ASSIGNMENT_DUE_SOON` once per member with work left, a day ahead, then marks the assignment.
+- **In-app inbox.** `Notifications.queue` writes an `IN_APP` row next to the email row for security, activity and lecture notices (already `SENT`, with its text, no job). Account links stay email only. Dedupe keys get an `inapp:` prefix so the two channels never block each other. The email delivery log lists email rows only.
+- **Model usage and budgets** (`usage` package). A request that may call the model opens an `LlmCallScope` (a thread-local) for its user and purpose; `ObservedLlmClient` adds each call's tokens to it; closing it upserts `llm_usage`. Before the call, `LlmUsage.allows` compares today's tokens (UTC) with the user's budget (own, else the role's); when spent, `POST /api/lectures/ask` answers from passages with `fallback: daily_ai_budget_reached` (a cached model answer still counts, as it costs nothing) and the user gets one inbox notice a day.
 
 ---
 
@@ -818,5 +833,7 @@ flowchart TB
 ```
 
 - The image is built in three stages (build, model download with SHA-256 check, JRE runtime) and runs as user 10001.
-- **Shutdown on a rollout:** the pod leaves the Service; `preStop` waits 5 s for that to spread; Spring stops accepting requests and drains in-flight ones (up to 30 s); the job worker waits up to 20 s for running jobs; the grace period is 45 s. A job still running is taken over by another replica when its lease expires.
+- **Shutdown on a rollout:** the pod leaves the Service; `preStop` waits 5 s for that to spread; Spring stops accepting requests and drains in-flight ones (up to 30 s). The job worker is a `SmartLifecycle` stopped first: it stops claiming, waits up to 15 s for running jobs, and hands back any still running (their lease ends at once, so another replica picks them up without waiting out the 5-minute lease). The grace period is 60 s. While a job runs, a heartbeat extends its lease every third of the lease, so a long job is never taken over by mistake.
+- **Probes and metrics** are on the management port 8081, which the Service does not expose; `monitoring/` holds a ServiceMonitor and the alert rules. A NetworkPolicy limits traffic in and out (see the README).
+- **Image:** BuildKit cache mounts for Maven, Spring Boot's layered jar (dependencies change less often than code), `-XX:MaxRAMPercentage=55` and `-XX:+ExitOnOutOfMemoryError`. CI builds it once, scans it with Trivy (failing on high or critical findings), records an SBOM and provenance, pushes it to GHCR on pushes, and prints its digest; the manifests deploy by digest.
 - PostgreSQL with pgvector and Redis are expected as managed services. The manifests have been rendered with `kubectl kustomize` but not applied to a cluster.

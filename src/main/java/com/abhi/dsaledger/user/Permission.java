@@ -20,7 +20,9 @@ public enum Permission {
     /** Change users' roles. */
     USERS_MANAGE("users:manage"),
     /** Read the security audit log across accounts. */
-    AUDIT_READ("audit:read");
+    AUDIT_READ("audit:read"),
+    /** Read model usage and cost across accounts. */
+    USAGE_READ("usage:read");
 
     private final String authority;
 

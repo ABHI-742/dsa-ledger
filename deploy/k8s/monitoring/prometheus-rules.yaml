@@ -1,0 +1,93 @@
+# Alerts on the app's own metrics (names as Micrometer exports them: dots become underscores, counters gain
+# _total, timers _seconds_count / _seconds_bucket). CI checks the rules with promtool.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: dsa-ledger
+  labels:
+    app.kubernetes.io/name: dsa-ledger
+spec:
+  groups:
+    - name: dsa-ledger
+      rules:
+        - alert: DsaLedgerHigh5xxRate
+          expr: |
+            sum(rate(http_server_requests_seconds_count{application="dsa-ledger",status=~"5.."}[5m]))
+              / sum(rate(http_server_requests_seconds_count{application="dsa-ledger"}[5m])) > 0.02
+          for: 10m
+          labels: { severity: page }
+          annotations: { summary: "More than 2% of requests fail with a server error" }
+        - alert: DsaLedgerSlowRequests
+          expr: |
+            histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application="dsa-ledger",
+              uri!~"/api/lectures/ask.*|/api/assistant.*"}[5m]))) > 1
+          for: 10m
+          labels: { severity: ticket }
+          annotations: { summary: "p95 latency over 1 s outside the AI endpoints" }
+        - alert: DsaLedgerDatabasePoolStarved
+          expr: |
+            max(hikaricp_connections_pending{application="dsa-ledger"}) > 5
+              or sum(increase(hikaricp_connections_timeout_total{application="dsa-ledger"}[5m])) > 0
+          for: 5m
+          labels: { severity: page }
+          annotations: { summary: "Requests are waiting for (or timing out on) a database connection" }
+        - alert: DsaLedgerJobBacklog
+          expr: max(dsaledger_jobs{status="QUEUED"}) > 200
+          for: 15m
+          labels: { severity: ticket }
+          annotations: { summary: "More than 200 background jobs waiting for 15 minutes" }
+        - alert: DsaLedgerJobsDead
+          expr: sum(increase(dsaledger_jobs_run_seconds_count{outcome="dead"}[1h])) > 0
+          labels: { severity: ticket }
+          annotations: { summary: "A background job used up its attempts; see /api/admin/jobs?status=DEAD" }
+        - alert: DsaLedgerLostLeases
+          expr: sum(increase(dsaledger_jobs_run_seconds_count{outcome="lost_lease"}[30m])) > 3
+          labels: { severity: ticket }
+          annotations: { summary: "Jobs finishing after their lease ran out (workers stalling or dying)" }
+        - alert: DsaLedgerNotificationsFailing
+          expr: |
+            sum(increase(dsaledger_notifications_total{outcome=~"failed|send_error"}[30m])) > 10
+              or sum(increase(dsaledger_notifications_alert_failures_total[15m])) > 0
+          labels: { severity: page }
+          annotations: { summary: "Email is failing (or security alerts could not be queued)" }
+        - alert: DsaLedgerLlmCircuitOpen
+          expr: max(resilience4j_circuitbreaker_state{name="llm",state="open"}) == 1
+          for: 5m
+          labels: { severity: ticket }
+          annotations: { summary: "The LLM provider is failing; answers fall back to extracts" }
+        - alert: DsaLedgerLeetCodeSyncFailing
+          expr: |
+            sum(increase(dsaledger_sync_runs_total{outcome!="ok"}[1h])) > 0
+              and sum(increase(dsaledger_sync_runs_total{outcome="ok"}[1h])) == 0
+          labels: { severity: ticket }
+          annotations: { summary: "Every LeetCode sync in the last hour failed" }
+        - alert: DsaLedgerRefreshTokenReuse
+          expr: sum(increase(dsaledger_auth_refresh_reuse_total[10m])) > 0
+          labels: { severity: security }
+          annotations: { summary: "A refresh token was used twice: a session was probably stolen" }
+        - alert: DsaLedgerForgedSessionCache
+          expr: sum(increase(dsaledger_auth_session_cache_rejected_total[10m])) > 0
+          labels: { severity: security }
+          annotations: { summary: "Redis held session state the app did not sign: something wrote to Redis directly" }
+        - alert: DsaLedgerLockoutSpike
+          expr: sum(increase(dsaledger_auth_lockouts_total[10m])) > 20
+          labels: { severity: security }
+          annotations: { summary: "Many accounts locked by wrong passwords: likely password guessing" }
+        - alert: DsaLedgerUngroundedAnswers
+          expr: |
+            sum(rate(dsaledger_rag_ungrounded_answers_total[1h]))
+              / sum(rate(dsaledger_rag_ask_seconds_count{cached="false"}[1h])) > 0.2
+          for: 1h
+          labels: { severity: ticket }
+          annotations: { summary: "More than 20% of answers are not supported by their sources" }
+        - alert: DsaLedgerHeapNearLimit
+          expr: |
+            sum by (pod) (jvm_memory_used_bytes{application="dsa-ledger",area="heap"})
+              / sum by (pod) (jvm_memory_max_bytes{application="dsa-ledger",area="heap"}) > 0.9
+          for: 10m
+          labels: { severity: ticket }
+          annotations: { summary: "A pod's heap is over 90% full" }
+        - alert: DsaLedgerPodRestarts
+          expr: sum by (pod) (increase(kube_pod_container_status_restarts_total{namespace="dsa-ledger"}[30m])) > 2
+          labels: { severity: page }
+          annotations: { summary: "A pod restarted more than twice in 30 minutes" }

@@ -41,8 +41,11 @@ public class InsightsController {
     private final TransactionTemplate tx;
     private final ObjectMapper json;
 
+    private final com.abhi.dsaledger.usage.LlmUsage usage;
+
     public InsightsController(ProgressReports reports, LectureRepository lectures, LlmClient llm,
-                              TransactionTemplate tx, ObjectMapper json) {
+                              TransactionTemplate tx, ObjectMapper json, com.abhi.dsaledger.usage.LlmUsage usage) {
+        this.usage = usage;
         this.reports = reports;
         this.lectures = lectures;
         this.llm = llm;
@@ -63,11 +66,11 @@ public class InsightsController {
                     .toList();
             return new InsightsView(report, lectureSuggestions, null, null);
         });
-        if (!narrative || !llm.enabled()) {
+        if (!narrative || !llm.enabled() || !usage.allows(userId)) {
             return base;
         }
         // The LLM call happens outside the transaction; if it fails the deterministic report still goes out.
-        try {
+        try (var scope = usage.scope(userId, "insights")) {
             String text = llm.complete(SYSTEM, json.writeValueAsString(base.report()));
             return new InsightsView(base.report(), base.lectures(), text, llm.name());
         } catch (Exception e) {

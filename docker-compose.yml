@@ -45,6 +45,13 @@ services:
         condition: service_healthy
     ports:
       - "8080:8080"
+    # Ready once readiness reports UP (no curl in the image: bash opens the connection itself).
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
     environment:
       DB_URL: jdbc:postgresql://postgres:5432/dsaledger
       DB_USER: dsaledger

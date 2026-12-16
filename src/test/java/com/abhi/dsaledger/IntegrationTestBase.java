@@ -51,14 +51,20 @@ import org.testcontainers.utility.DockerImageName;
     // A signing key generated per test context (production loads JWT_SIGNING_KEYS).
     "dsaledger.jwt.allow-generated-key=true",
     // The suite logs the admin in directly; AdminProtectionIntegrationTest covers the forced change.
-    "dsaledger.admin.require-password-change=false"})
+    "dsaledger.admin.require-password-change=false",
+    // The mocked LeetCode client has no profiles; LeetCodeOwnershipIntegrationTest turns the check back on.
+    "dsaledger.leetcode.require-ownership=false",
+    // No cron tasks (purges) firing inside the cached test contexts; tests call them directly.
+    "dsaledger.scheduling.enabled=false"})
 @Import(IntegrationTestBase.CapturedMail.class)
 @AutoConfigureMockMvc
 @AutoConfigureObservability // tests turn metrics export off by default; /actuator/prometheus is part of the contract
 public abstract class IntegrationTestBase {
 
+    // Spring caches up to 32 test contexts, each with its own pool: the default 100 connections run out.
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>(
-        DockerImageName.parse("pgvector/pgvector:pg16").asCompatibleSubstituteFor("postgres"));
+        DockerImageName.parse("pgvector/pgvector:pg16").asCompatibleSubstituteFor("postgres"))
+        .withCommand("postgres", "-c", "fsync=off", "-c", "max_connections=400");
 
     @SuppressWarnings("resource")
     static final GenericContainer<?> REDIS = new GenericContainer<>(DockerImageName.parse("redis:7-alpine"))
@@ -77,6 +83,9 @@ public abstract class IntegrationTestBase {
         r.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         r.add("spring.datasource.username", POSTGRES::getUsername);
         r.add("spring.datasource.password", POSTGRES::getPassword);
+        // Cached contexts that sit idle give their connections back.
+        r.add("spring.datasource.hikari.minimum-idle", () -> 1);
+        r.add("spring.datasource.hikari.idle-timeout", () -> 10_000);
         r.add("spring.data.redis.host", REDIS::getHost);
         r.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
         r.add("dsaledger.admin.username", () -> ADMIN);
@@ -103,6 +112,12 @@ public abstract class IntegrationTestBase {
     static class CapturedMail {
         @Bean
         @Primary
+        java.time.Clock testClock() {
+            return CLOCK;
+        }
+
+        @Bean
+        @Primary
         Mailer capturingMailer() {
             return email -> {
                 if (FAIL_MAIL) {
@@ -114,6 +129,16 @@ public abstract class IntegrationTestBase {
     }
 
     protected static final java.util.List<Mail> SENT = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** The app's clock: real time unless a test pins it. Reset after every test, as is the mail switch. */
+    protected static final MutableClock CLOCK = new MutableClock();
+
+    @org.junit.jupiter.api.AfterEach
+    void resetSharedTestState() {
+        CLOCK.reset();
+        FAIL_MAIL = false;
+        SENT.clear(); // tests read their own unique addresses, but the list need not grow for the whole run
+    }
 
     /** While true, every send fails as if the mail server were down. Reset it in a finally block. */
     protected static volatile boolean FAIL_MAIL;
@@ -140,11 +165,14 @@ public abstract class IntegrationTestBase {
     @Autowired
     protected JobQueue jobQueue;
 
-    /** Runs due jobs in this context until job {@code id} is DONE or DEAD (retries included), and returns it. */
+    /**
+     * Runs job {@code id} (and only it: other classes' jobs share this database) until it is DONE or DEAD, retries
+     * included, and returns it.
+     */
     protected Job awaitJob(long id) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 15_000;
         while (System.currentTimeMillis() < deadline) {
-            jobWorker.runDueNow();
+            jobWorker.runOne(id);
             Job job = jobQueue.find(id).orElseThrow();
             if (job.status().equals("DONE") || job.status().equals("DEAD")) {
                 return job;

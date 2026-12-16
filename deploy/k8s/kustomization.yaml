@@ -14,7 +14,11 @@ resources:
   - service.yaml
   - hpa.yaml
   - pdb.yaml
+  - networkpolicy.yaml
+# Deploy by digest, never a moving tag. CI prints the digest of each published image; set it with
+#   cd deploy/k8s && kustomize edit set image dsa-ledger=ghcr.io/abhi-742/dsa-ledger@sha256:<digest>
+# then run the migration Job (migrate-job.yaml) with the same digest before applying.
 images:
   - name: dsa-ledger
     newName: ghcr.io/abhi-742/dsa-ledger
-    newTag: latest
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

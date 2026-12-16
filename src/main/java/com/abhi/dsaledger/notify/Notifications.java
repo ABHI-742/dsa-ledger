@@ -68,10 +68,17 @@ public class Notifications {
      * Records the notification and queues its delivery. Returns its id, or empty when nothing was queued: the user
      * turned this kind off, or the key says it was already sent or is already pending.
      */
+    @org.springframework.transaction.annotation.Transactional // the row and its job together, or neither
     public Optional<Long> queue(long userId, NotificationType type, Map<String, ?> params, Key key) {
         if (!type.required() && !preferences.enabled(userId, type)) {
             meters.counter("dsaledger.notifications.queued", "type", type.name(), "outcome", "turned_off").increment();
             return Optional.empty();
+        }
+        // The inbox copy goes to the account, so not for a message addressed elsewhere (the old address).
+        Optional<Long> inApp = type.inApp() && key.recipient() == null ? inbox(userId, type, params, key)
+            : Optional.empty();
+        if (!type.email()) {
+            return inApp;
         }
         List<Long> inserted = jdbc.queryForList("""
             INSERT INTO notification (user_id, type, recipient, params, dedupe_key, collapse_key)
@@ -88,6 +95,21 @@ public class Notifications {
             MAX_ATTEMPTS);
         meters.counter("dsaledger.notifications.queued", "type", type.name(), "outcome", "queued").increment();
         return Optional.of(id);
+    }
+
+    /** Writes the in-app copy, already SENT: it needs no delivery. */
+    private Optional<Long> inbox(long userId, NotificationType type, Map<String, ?> params, Key key) {
+        InboxText.Text text = InboxText.of(type, params);
+        List<Long> ids = jdbc.queryForList("""
+            INSERT INTO notification (user_id, type, channel, status, subject, body, params, dedupe_key, sent_at)
+            VALUES (?, ?, 'IN_APP', 'SENT', ?, ?, ?::jsonb, ?, now())
+            ON CONFLICT DO NOTHING
+            RETURNING id
+            """, Long.class, userId, type.name(), text.title(), text.body(), write(params),
+            key.dedupeKey() == null ? null : "inapp:" + key.dedupeKey());
+        meters.counter("dsaledger.notifications.queued", "type", type.name(), "outcome",
+            ids.isEmpty() ? "duplicate" : "in_app").increment();
+        return ids.stream().findFirst();
     }
 
     public Optional<Long> queue(long userId, NotificationType type, Map<String, ?> params) {

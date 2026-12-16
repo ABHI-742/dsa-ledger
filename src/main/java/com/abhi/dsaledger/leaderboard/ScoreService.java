@@ -41,7 +41,19 @@ public class ScoreService {
         ON CONFLICT (user_id) DO UPDATE SET score = EXCLUDED.score, easy = EXCLUDED.easy,
             medium = EXCLUDED.medium, hard = EXCLUDED.hard, last_solved_at = EXCLUDED.last_solved_at,
             updated_at = now()
+        WHERE (user_score.score, user_score.easy, user_score.medium, user_score.hard, user_score.last_solved_at)
+              IS DISTINCT FROM (EXCLUDED.score, EXCLUDED.easy, EXCLUDED.medium, EXCLUDED.hard, EXCLUDED.last_solved_at)
         """;
+
+    /*
+     * Transaction-scoped advisory locks. The aggregate reads the snapshot taken when its statement starts, so two
+     * transactions adding solves for one user at once could each write a total that misses the other's solve.
+     * Taking the user's lock in a statement of its own makes the second aggregate start after the first commits.
+     * Per-user recomputes share the ALL_USERS lock; a full recompute takes it exclusively.
+     */
+    private static final int USER_LOCKS = 4201;
+    private static final int GLOBAL_LOCKS = 4200;
+    private static final int ALL_USERS = 0;
 
     private final JdbcTemplate jdbc;
     private final LeaderboardIndex index;
@@ -54,16 +66,19 @@ public class ScoreService {
     /** Must run inside the transaction that changed the user's solves. */
     @Transactional(propagation = Propagation.MANDATORY)
     public void recompute(long userId) {
-        int rows = jdbc.update(UPSERT.formatted(AGGREGATE.formatted(POINTS, "WHERE s.user_id = ?")), userId);
-        if (rows == 0) {
-            jdbc.update("DELETE FROM user_score WHERE user_id = ?", userId);
-        }
+        jdbc.query("SELECT pg_advisory_xact_lock_shared(?, ?)", rs -> { }, GLOBAL_LOCKS, ALL_USERS);
+        jdbc.query("SELECT pg_advisory_xact_lock(?, ?)", rs -> { }, USER_LOCKS, (int) (userId % Integer.MAX_VALUE));
+        jdbc.update(UPSERT.formatted(AGGREGATE.formatted(POINTS, "WHERE s.user_id = ?")), userId);
+        // Zero rows above means either no solves left or nothing changed; only the first removes the score.
+        jdbc.update("DELETE FROM user_score WHERE user_id = ? AND NOT EXISTS (SELECT 1 FROM solved_problem WHERE user_id = ?)",
+            userId, userId);
         afterCommit(() -> index.refreshUser(userId));
     }
 
     /** For catalog changes (difficulty edits, deleted problems) that move many users' scores at once. */
     @Transactional(propagation = Propagation.MANDATORY)
     public void recomputeAll() {
+        jdbc.query("SELECT pg_advisory_xact_lock(?, ?)", rs -> { }, GLOBAL_LOCKS, ALL_USERS);
         jdbc.update(UPSERT.formatted(AGGREGATE.formatted(POINTS, "")));
         jdbc.update("DELETE FROM user_score u WHERE NOT EXISTS (SELECT 1 FROM solved_problem s WHERE s.user_id = u.user_id)");
         afterCommit(index::rebuild);

@@ -84,6 +84,17 @@ public class LeetCodeGateway {
         }
     }
 
+    public java.util.Optional<String> aboutMe(String username) {
+        try {
+            return RateLimiter.decorateSupplier(limiter,
+                CircuitBreaker.decorateSupplier(breaker, () -> client.aboutMe(username))).get();
+        } catch (CallNotPermittedException e) {
+            throw new LeetCodeException("LeetCode circuit breaker is open; retrying later", true);
+        } catch (RequestNotPermitted e) {
+            throw new LeetCodeException("LeetCode client-side rate limit reached; retrying later", true);
+        }
+    }
+
     public CircuitBreaker.State state() {
         return breaker.getState();
     }

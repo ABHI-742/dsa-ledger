@@ -54,8 +54,9 @@ public class JobController {
     public List<Job> list(@RequestParam(defaultValue = "DEAD")
                           @Pattern(regexp = "(?i)QUEUED|RUNNING|DONE|DEAD", message = "must be QUEUED, RUNNING, DONE or DEAD")
                           String status,
-                          @RequestParam(defaultValue = "50") @Min(1) @Max(200) int limit) {
-        return queue.list(status.toUpperCase(), limit);
+                          @RequestParam(defaultValue = "50") @Min(1) @Max(200) int limit,
+                          @RequestParam(required = false) @Min(1) Long before) {
+        return queue.list(status.toUpperCase(), before, limit);
     }
 
     @GetMapping("/api/admin/jobs/stats")
@@ -70,6 +71,7 @@ public class JobController {
     @ResponseStatus(HttpStatus.ACCEPTED)
     public Job retry(@AuthenticationPrincipal Jwt jwt, @PathVariable long id) {
         if (!queue.requeue(id)) {
+            queue.find(id).orElseThrow(() -> ApiException.notFound("job"));
             throw ApiException.conflict("only DEAD jobs can be retried");
         }
         audit.recordStaffAction(SecurityEventType.JOB_RETRIED, jwt, Map.of("job", id));

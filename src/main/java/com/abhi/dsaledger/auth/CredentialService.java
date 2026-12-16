@@ -31,7 +31,8 @@ public class CredentialService {
     @Transactional
     public Ended replacePassword(long userId, String newHash) {
         Integer version = jdbc.queryForObject("""
-            UPDATE app_user SET password_hash = ?, token_version = token_version + 1, password_change_required = FALSE
+            UPDATE app_user SET password_hash = ?, token_version = token_version + 1, password_change_required = FALSE,
+                unsubscribe_secret = replace(gen_random_uuid()::text, '-', '') -- old unsubscribe links stop working
             WHERE id = ? RETURNING token_version
             """, Integer.class, newHash, userId);
         return finish(userId, version);
@@ -41,8 +42,11 @@ public class CredentialService {
     @Transactional
     public Ended endAllSessions(long userId) {
         Integer version = jdbc.queryForObject(
-            "UPDATE app_user SET token_version = token_version + 1 WHERE id = ? RETURNING token_version",
-            Integer.class, userId);
+            """
+            UPDATE app_user SET token_version = token_version + 1,
+                unsubscribe_secret = replace(gen_random_uuid()::text, '-', '')
+            WHERE id = ? RETURNING token_version
+            """, Integer.class, userId);
         return finish(userId, version);
     }
 

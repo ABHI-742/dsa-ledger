@@ -69,6 +69,17 @@ public class JobQueue {
             """.formatted(COLUMNS), this::row, worker, (double) lease.toSeconds(), limit);
     }
 
+    /** Claims one particular job if it is queued and due (tests, and an admin "run now"). */
+    public Optional<Job> claimOne(String worker, long id, Duration lease) {
+        return jdbc.query("""
+            UPDATE job SET status = 'RUNNING', locked_by = ?, locked_until = now() + make_interval(secs => ?),
+                           attempts = attempts + 1, updated_at = now()
+            WHERE id = (SELECT id FROM job WHERE id = ? AND status = 'QUEUED' AND run_at <= now()
+                        FOR UPDATE SKIP LOCKED)
+            RETURNING %s
+            """.formatted(COLUMNS), this::row, worker, (double) lease.toSeconds(), id).stream().findFirst();
+    }
+
     /** Only the current lease holder can finish a job; a worker whose lease expired gets false. */
     public boolean complete(long id, String worker, Object result) {
         return jdbc.update("""
@@ -113,6 +124,39 @@ public class JobQueue {
             """.formatted(COLUMNS), this::row);
     }
 
+    /**
+     * Pushes back the lease of every job this worker is running. Called periodically, so a long job (indexing a
+     * large transcript) keeps its lease while its worker is alive and is retried elsewhere only if the worker dies.
+     */
+    public int extendLeases(String worker, Duration lease) {
+        return jdbc.update("""
+            UPDATE job SET locked_until = now() + make_interval(secs => ?), updated_at = now()
+            WHERE status = 'RUNNING' AND locked_by = ?
+            """, (double) lease.toSeconds(), worker);
+    }
+
+    /**
+     * At shutdown: returns this worker's unfinished jobs to the queue at once, without using up the attempt, rather
+     * than leaving them until their lease expires. A job that still finishes afterwards loses its lease (handlers
+     * are idempotent).
+     */
+    public int release(String worker) {
+        return jdbc.update("""
+            UPDATE job SET status = 'QUEUED', locked_by = NULL, locked_until = NULL, run_at = now(),
+                           attempts = greatest(attempts - 1, 0), last_error = 'released at shutdown', updated_at = now()
+            WHERE status = 'RUNNING' AND locked_by = ?
+            """, worker);
+    }
+
+    /** Counts of the states worth watching. Only these, so the partial indexes answer it without a table scan. */
+    public Map<String, Long> liveCounts() {
+        return jdbc.queryForObject("""
+            SELECT count(*) FILTER (WHERE status = 'QUEUED'), count(*) FILTER (WHERE status = 'RUNNING'),
+                   count(*) FILTER (WHERE status = 'DEAD')
+            FROM job WHERE status IN ('QUEUED', 'RUNNING', 'DEAD')
+            """, (rs, i) -> Map.of("QUEUED", rs.getLong(1), "RUNNING", rs.getLong(2), "DEAD", rs.getLong(3)));
+    }
+
     /** Admin: put a dead job back in the queue with a fresh set of attempts. */
     public boolean requeue(long id) {
         return jdbc.update("""
@@ -127,8 +171,13 @@ public class JobQueue {
     }
 
     public List<Job> list(String status, int limit) {
-        return jdbc.query("SELECT " + COLUMNS + " FROM job WHERE status = ? ORDER BY id DESC LIMIT ?",
-            this::row, status, limit);
+        return list(status, null, limit);
+    }
+
+    /** Newest first; {@code before} is the id of the last job of the previous page. */
+    public List<Job> list(String status, Long before, int limit) {
+        return jdbc.query("SELECT " + COLUMNS + " FROM job WHERE status = ? AND (?::bigint IS NULL OR id < ?) "
+            + "ORDER BY id DESC LIMIT ?", this::row, status, before, before, limit);
     }
 
     public Map<String, Long> countsByStatus() {

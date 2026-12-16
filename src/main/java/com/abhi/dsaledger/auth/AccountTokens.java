@@ -8,6 +8,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
 
+import com.abhi.dsaledger.config.ServerKeys;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -22,7 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class AccountTokens {
 
-    public enum Purpose { PASSWORD_RESET, VERIFY_EMAIL }
+    public enum Purpose { PASSWORD_RESET, VERIFY_EMAIL, REVERT_EMAIL }
 
     public record Token(long id, long userId, String email) {
     }
@@ -30,9 +31,37 @@ public class AccountTokens {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final JdbcTemplate jdbc;
+    private final ServerKeys keys;
 
-    public AccountTokens(JdbcTemplate jdbc) {
+    public AccountTokens(JdbcTemplate jdbc, ServerKeys keys) {
         this.jdbc = jdbc;
+        this.keys = keys;
+    }
+
+    /**
+     * The token for the link in one email. Re-rendering the same email (a retried send, or a second worker after a
+     * lost lease) gives the same token and leaves it as it was, instead of cancelling the link in a copy that may
+     * already have arrived. The token is derived from the notification id under a server key, so it can be
+     * produced again without ever being stored.
+     */
+    @Transactional
+    public String issueFor(long notificationId, long userId, Purpose purpose, String email, Duration ttl) {
+        String token = keys.mac("account-token", notificationId + "|" + purpose.name());
+        String hash = RefreshTokenService.hash(token);
+        Boolean already = jdbc.queryForObject(
+            "SELECT EXISTS (SELECT 1 FROM account_token WHERE notification_id = ? AND purpose = ? AND token_hash = ?)",
+            Boolean.class, notificationId, purpose.name(), hash);
+        if (Boolean.TRUE.equals(already)) {
+            return token;
+        }
+        cancel(userId, purpose);
+        jdbc.update("""
+            INSERT INTO account_token (user_id, purpose, token_hash, email, expires_at, notification_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (notification_id, purpose) WHERE notification_id IS NOT NULL DO UPDATE
+                SET token_hash = EXCLUDED.token_hash, used_at = NULL, expires_at = EXCLUDED.expires_at
+            """, userId, purpose.name(), hash, email, Timestamp.from(Instant.now().plus(ttl)), notificationId);
+        return token;
     }
 
     @Transactional

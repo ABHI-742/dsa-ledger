@@ -26,6 +26,11 @@ public class LeetCodeGraphQlClient implements LeetCodeClient {
           recentAcSubmissionList(username: $username, limit: $limit) { title titleSlug timestamp }
         }""";
 
+    static final String PROFILE_QUERY = """
+        query profile($username: String!) {
+          matchedUser(username: $username) { profile { aboutMe } }
+        }""";
+
     private final RestClient http;
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -50,6 +55,30 @@ public class LeetCodeGraphQlClient implements LeetCodeClient {
         return f;
     }
 
+    private static String describe(RestClientException e) {
+        if (e instanceof org.springframework.web.client.RestClientResponseException r) {
+            return "HTTP " + r.getStatusCode().value();
+        }
+        return e instanceof org.springframework.web.client.ResourceAccessException ? "network error" : "request error";
+    }
+
+    @Override
+    public java.util.Optional<String> aboutMe(String username) {
+        JsonNode body;
+        try {
+            body = http.post().uri("/graphql")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("query", PROFILE_QUERY, "variables", Map.of("username", username)))
+                .retrieve()
+                .body(JsonNode.class);
+        } catch (RestClientException e) {
+            throw new LeetCodeException("LeetCode request failed", e);
+        }
+        JsonNode about = body == null ? null : body.path("data").path("matchedUser").path("profile").path("aboutMe");
+        return about == null || about.isMissingNode() || about.isNull()
+            ? java.util.Optional.empty() : java.util.Optional.of(about.asText());
+    }
+
     @Override
     public List<AcceptedSubmission> recentAccepted(String username, int limit) {
         JsonNode body;
@@ -60,7 +89,8 @@ public class LeetCodeGraphQlClient implements LeetCodeClient {
                 .retrieve()
                 .body(JsonNode.class);
         } catch (RestClientException e) {
-            throw new LeetCodeException("LeetCode request failed: " + e.getMessage(), e);
+            // Not e.getMessage(): it can carry the upstream response body, which ends up in sync_error and emails.
+            throw new LeetCodeException("LeetCode request failed: " + describe(e), e);
         }
         if (body == null) {
             throw new LeetCodeException("LeetCode returned an empty body", true);

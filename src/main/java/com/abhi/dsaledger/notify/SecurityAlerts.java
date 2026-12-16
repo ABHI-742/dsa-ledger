@@ -8,6 +8,7 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.UUID;
 
+import com.abhi.dsaledger.config.IsolatedWrites;
 import com.abhi.dsaledger.user.AppUserRepository;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.http.HttpServletRequest;
@@ -15,17 +16,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
 /**
  * Tells account owners about security events: a sign-in from a browser not seen before, a lockout after wrong
- * passwords, a stolen session, an email change. Each alert is queued in its own transaction, because the request
- * that triggers it often fails on purpose (a refused login), and a failure to queue is logged, never thrown:
- * a broken alert must not break sign-in.
+ * passwords, a stolen session, an email change. A failure to queue is logged, never thrown: a broken alert must not
+ * break sign-in. Inside a caller's transaction an alert joins it through a savepoint, never a second pooled
+ * connection (callers each waiting for a second connection could starve the pool); outside one it gets its own.
  */
 @Component
 public class SecurityAlerts {
@@ -35,16 +33,15 @@ public class SecurityAlerts {
     private final Notifications notifications;
     private final AppUserRepository users;
     private final JdbcTemplate jdbc;
-    private final TransactionTemplate newTx;
+    private final IsolatedWrites isolated;
     private final MeterRegistry meters;
 
     public SecurityAlerts(Notifications notifications, AppUserRepository users, JdbcTemplate jdbc,
-                          PlatformTransactionManager txManager, MeterRegistry meters) {
+                          IsolatedWrites isolated, MeterRegistry meters) {
         this.notifications = notifications;
         this.users = users;
         this.jdbc = jdbc;
-        this.newTx = new TransactionTemplate(txManager);
-        this.newTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.isolated = isolated;
         this.meters = meters;
     }
 
@@ -103,7 +100,7 @@ public class SecurityAlerts {
 
     private void safely(String what, Runnable alert) {
         try {
-            newTx.executeWithoutResult(s -> alert.run());
+            isolated.run(alert);
         } catch (RuntimeException e) {
             meters.counter("dsaledger.notifications.alert_failures").increment();
             log.error("Could not queue the {} alert: {}", what, e.getMessage());

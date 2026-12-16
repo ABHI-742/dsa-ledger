@@ -104,7 +104,10 @@ class LeaderboardIntegrationTest extends IntegrationTestBase {
         long rows = jdbc.queryForObject("SELECT count(*) FROM user_score", Long.class);
 
         redis.delete("dsaledger:lb:global");
-        assertThat(leaderboard.global(200).entries()).isEmpty(); // index lost, Postgres untouched
+        // Index lost, Postgres untouched: the board is served from Postgres until the index is rebuilt.
+        LeaderboardService.Board meanwhile = leaderboard.global(200);
+        assertThat(meanwhile.source()).isEqualTo("postgres");
+        assertThat(meanwhile.entries()).hasSize((int) Math.min(rows, 200));
         reconciler.reconcile();
         assertThat(redis.opsForZSet().zCard("dsaledger:lb:global")).isEqualTo(rows);
         assertThat(leaderboard.global(200).entries()).hasSize((int) Math.min(rows, 200));

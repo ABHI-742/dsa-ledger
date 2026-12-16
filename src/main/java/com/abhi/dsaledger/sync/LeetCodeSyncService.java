@@ -52,11 +52,22 @@ public class LeetCodeSyncService {
     private final Notifications notifications;
     private final int limit;
     private final int maxAttempts;
+    private final boolean requireOwnership;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
+
+    private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
+    private static final char[] CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789".toCharArray();
+
+    /** Whether the linked account is confirmed as the user's, and the code to show them until it is. */
+    public record Ownership(boolean verified, String code) {
+    }
 
     public LeetCodeSyncService(LeetCodeGateway leetCode, AppUserRepository users, ProblemRepository problems,
                                SolvedProblemRepository solved, ScoreService scores, JobQueue jobs,
                                TransactionTemplate tx, MeterRegistry meters, DsaLedgerProperties props,
-                               Notifications notifications) {
+                               Notifications notifications, org.springframework.jdbc.core.JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+        this.requireOwnership = props.leetcode().requireOwnership();
         this.leetCode = leetCode;
         this.notifications = notifications;
         this.users = users;
@@ -74,11 +85,77 @@ public class LeetCodeSyncService {
      * Queues a sync for the user and returns the job id. A sync already queued or running for the user is
      * returned instead of adding a second one (dedupe key), so repeated clicks cost one LeetCode call.
      */
+    /**
+     * Records a newly linked (or changed, or with null removed) LeetCode username. A new name starts unconfirmed
+     * with a fresh code for the user to put in that account's "About me"; relinking the same name keeps its state.
+     */
+    public Ownership link(long userId, String username) {
+        if (username == null) {
+            jdbc.update("UPDATE app_user SET leetcode_username = NULL, leetcode_link_code = NULL, "
+                + "leetcode_verified_at = NULL WHERE id = ?", userId);
+            return new Ownership(false, null);
+        }
+        String code = "dsa-ledger-" + randomCode();
+        jdbc.update("""
+            UPDATE app_user SET leetcode_link_code = ?, leetcode_verified_at = CASE WHEN ? THEN NULL ELSE now() END,
+                                leetcode_username = ?
+            WHERE id = ? AND leetcode_username IS DISTINCT FROM ?
+            """, code, requireOwnership, username, userId, username);
+        return ownership(userId);
+    }
+
+    public Ownership ownership(long userId) {
+        return jdbc.query("SELECT leetcode_verified_at IS NOT NULL, leetcode_link_code FROM app_user WHERE id = ?",
+                (rs, i) -> new Ownership(rs.getBoolean(1), rs.getBoolean(1) ? null : rs.getString(2)), userId)
+            .stream().findFirst().orElse(new Ownership(false, null));
+    }
+
+    /** Looks for the code in the linked account's public "About me"; confirms the link if it is there. */
+    public Ownership confirmOwnership(long userId) {
+        record Link(String username, String code, boolean verified) {
+        }
+        Link link = jdbc.query("SELECT leetcode_username, leetcode_link_code, leetcode_verified_at IS NOT NULL "
+                + "FROM app_user WHERE id = ?", (rs, i) -> new Link(rs.getString(1), rs.getString(2), rs.getBoolean(3)),
+            userId).stream().findFirst().orElseThrow(() -> ApiException.notFound("user"));
+        if (link.username() == null) {
+            throw ApiException.badRequest("link a LeetCode username first (PUT /api/me/leetcode)");
+        }
+        if (link.verified()) {
+            return new Ownership(true, null);
+        }
+        String about;
+        try {
+            about = leetCode.aboutMe(link.username()).orElse("");
+        } catch (LeetCodeClient.LeetCodeException e) {
+            throw new ApiException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
+                "could not reach LeetCode; try again shortly");
+        }
+        if (link.code() == null || !about.contains(link.code())) {
+            throw ApiException.conflict("put " + link.code() + " in the \"About me\" of LeetCode user "
+                + link.username() + ", then try again (you can remove it afterwards)");
+        }
+        jdbc.update("UPDATE app_user SET leetcode_verified_at = now() WHERE id = ? AND leetcode_link_code = ?",
+            userId, link.code());
+        return new Ownership(true, null);
+    }
+
+    private static String randomCode() {
+        char[] c = new char[10];
+        for (int i = 0; i < c.length; i++) {
+            c[i] = CODE_ALPHABET[RANDOM.nextInt(CODE_ALPHABET.length)];
+        }
+        return new String(c);
+    }
+
     public long enqueue(long userId) {
         return tx.execute(s -> {
             AppUser u = users.findById(userId).orElseThrow(() -> ApiException.notFound("user"));
             if (u.getLeetcodeUsername() == null) {
                 throw ApiException.badRequest("link a LeetCode username first (PUT /api/me/leetcode)");
+            }
+            if (requireOwnership && !ownership(userId).verified()) {
+                throw ApiException.conflict("confirm that this LeetCode account is yours first "
+                    + "(POST /api/me/leetcode/verify)");
             }
             u.markSyncQueued();
             return jobs.enqueue(LeetCodeSyncJob.TYPE, Map.of("userId", userId), userId,
@@ -90,6 +167,9 @@ public class LeetCodeSyncService {
     public int enqueueAll() {
         int n = 0;
         for (AppUser u : users.findByLeetcodeUsernameIsNotNull()) {
+            if (requireOwnership && !ownership(u.getId()).verified()) {
+                continue;
+            }
             try {
                 enqueue(u.getId());
                 n++;

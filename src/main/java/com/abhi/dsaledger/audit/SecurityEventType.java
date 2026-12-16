@@ -17,6 +17,10 @@ public enum SecurityEventType {
     PASSWORD_RESET_REJECTED,
     EMAIL_CHANGED,
     EMAIL_VERIFIED,
+    EMAIL_REVERTED,           // the previous address undid an email change
+    NOTIFICATIONS_CHANGED,
+    LEETCODE_LINKED,
+    LLM_BUDGET_CHANGED,
     ADMIN_CREATED,
     ROLE_CHANGED,
     // Staff actions: user_id is who did it, details name the target.

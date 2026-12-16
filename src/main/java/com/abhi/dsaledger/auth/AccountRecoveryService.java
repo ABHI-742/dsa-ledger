@@ -26,6 +26,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -61,12 +62,15 @@ public class AccountRecoveryService {
     private final SecurityAlerts alerts;
     private final TransactionTemplate tx;
     private final RateLimiter.Limit perAddress;
+    private final RateLimiter.Limit emailChanges;
+    private final JdbcTemplate jdbc;
 
     public AccountRecoveryService(AppUserRepository users, AccountTokens tokens, AccountEmails emails,
                                   PasswordPolicy policy, PasswordEncoder encoder, PasswordAuthenticator authenticator,
                                   CredentialService credentials, LoginThrottle throttle, RateLimiter limiter,
                                   SecurityAudit audit, SecurityAlerts alerts, TransactionTemplate tx,
-                                  DsaLedgerProperties props) {
+                                  DsaLedgerProperties props, JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
         this.alerts = alerts;
         this.users = users;
         this.tokens = tokens;
@@ -81,6 +85,7 @@ public class AccountRecoveryService {
         this.tx = tx;
         int perHour = props.account().resetRequestsPerHour();
         this.perAddress = new RateLimiter.Limit("reset-email", perHour, Duration.ofHours(1), perHour);
+        this.emailChanges = new RateLimiter.Limit("email-change", 3, Duration.ofHours(1), 3);
     }
 
     /** Always returns normally: the caller answers the same whether or not anything was sent. */
@@ -143,6 +148,12 @@ public class AccountRecoveryService {
 
     /** Sets a new, unverified address (current password required) and mails it a verification link. */
     public void changeEmail(long userId, String email, String currentPassword) {
+        // Each change mails a link to the new address: without a limit, one account could flood any inbox.
+        RateLimiter.Result allowed = limiter.check(emailChanges, "user:" + userId);
+        if (!allowed.allowed()) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                "too many email changes; try again in " + Math.max(1, allowed.retryAfterMillis() / 60_000) + " min");
+        }
         AppUser current = users.findById(userId)
             .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "authentication required"));
         AccountUserDetails account;
@@ -157,6 +168,16 @@ public class AccountRecoveryService {
             AppUser user = users.findById(account.id()).orElseThrow();
             user.changeEmail(email.trim());
             users.saveAndFlush(user);
+            // The verified address it replaces can undo the change for a while. A second change inside that window
+            // keeps the first address: that is the owner's, if the changes were someone else's.
+            jdbc.update("""
+                UPDATE app_user SET
+                    previous_email = CASE WHEN previous_email_until > now() THEN previous_email ELSE ? END,
+                    previous_email_until = CASE WHEN previous_email_until > now() THEN previous_email_until
+                                                WHEN ?::text IS NULL THEN NULL
+                                                ELSE now() + make_interval(secs => ?) END
+                WHERE id = ?
+                """, previousVerified, previousVerified, AccountRecoveryWindow.REVERT.toSeconds(), user.getId());
             // Links sent to the old address must stop working.
             tokens.cancel(user.getId(), AccountTokens.Purpose.PASSWORD_RESET);
             tokens.cancel(user.getId(), AccountTokens.Purpose.VERIFY_EMAIL);
@@ -165,6 +186,40 @@ public class AccountRecoveryService {
         audit.record(SecurityEventType.EMAIL_CHANGED, userId, account.username(),
             Map.of("previousWasVerified", hadVerified));
         alerts.emailChanged(userId, previousVerified, email.trim());
+    }
+
+    /**
+     * Undoes an email change from the link sent to the previous address: puts that address back (verified), clears
+     * the password and ends every session, so whoever made the change is out, and mails a reset link to the restored
+     * address so its owner can choose a new password.
+     */
+    public void revertEmail(String token) {
+        AccountTokens.Token found = tokens.find(token, AccountTokens.Purpose.REVERT_EMAIL)
+            .orElseThrow(() -> ApiException.badRequest(INVALID_LINK));
+        String unusable = encoder.encode(java.util.UUID.randomUUID().toString()); // nobody knows it
+        try {
+            tx.executeWithoutResult(status -> {
+                if (!tokens.consume(found)) {
+                    throw ApiException.badRequest(INVALID_LINK);
+                }
+                AppUser user = users.findById(found.userId()).orElseThrow(() -> ApiException.badRequest(INVALID_LINK));
+                user.changeEmail(found.email());
+                user.markEmailVerified(Instant.now());
+                users.saveAndFlush(user);
+                jdbc.update("UPDATE app_user SET previous_email = NULL, previous_email_until = NULL WHERE id = ?",
+                    user.getId());
+                for (AccountTokens.Purpose p : AccountTokens.Purpose.values()) {
+                    tokens.cancel(user.getId(), p);
+                }
+                credentials.replacePassword(user.getId(), unusable);
+                emails.sendPasswordReset(user.getId());
+            });
+        } catch (DataIntegrityViolationException e) {
+            throw ApiException.conflict("this address is now verified on another account");
+        }
+        AppUser user = users.findById(found.userId()).orElseThrow();
+        throttle.reset(user.getUsername());
+        audit.record(SecurityEventType.EMAIL_REVERTED, user.getId(), user.getUsername());
     }
 
     private ApiException rejectedReset() {

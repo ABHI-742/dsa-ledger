@@ -259,7 +259,26 @@ async function loadSecurity() {
   $('#activity-list').replaceChildren(...events.map((ev) => el('li', {},
     `${new Date(ev.occurredAt).toLocaleString()} ${ev.type.toLowerCase().replaceAll('_', ' ')} from ${ev.ip || '?'}`)));
   loadNotifications();
+  loadInbox();
 }
+async function loadInbox() {
+  try {
+    const [items, count, usage] = await Promise.all([api('/api/me/inbox?limit=20'),
+      api('/api/me/inbox/unread-count'), api('/api/me/llm-usage?days=1')]);
+    $('#inbox-unread').textContent = count.unread ? `(${count.unread} unread)` : '';
+    $('#inbox-list').replaceChildren(...items.map((n) => el('li', {},
+      el(n.readAt ? 'span' : 'strong', {}, n.title), ` ${new Date(n.createdAt).toLocaleString()}`,
+      n.body ? el('div', {}, n.body) : '',
+      n.readAt ? '' : el('button', { type: 'button', onclick: async () => {
+        try { await api(`/api/me/inbox/${n.id}/read`, { method: 'POST' }); loadInbox(); } catch (e) { say(e.message); }
+      } }, 'Mark read'))));
+    $('#llm-usage').textContent = `${usage.usedToday.toLocaleString()} of ${usage.dailyTokens.toLocaleString()} tokens used`
+      + (usage.remainingToday ? '' : ': answers quote lecture passages until midnight UTC');
+  } catch (e) { say(e.message); }
+}
+$('#inbox-read-all').addEventListener('click', async () => {
+  try { await api('/api/me/inbox/read-all', { method: 'POST' }); loadInbox(); } catch (e) { say(e.message); }
+});
 async function loadNotifications() {
   try {
     const s = await api('/api/me/notification-settings');
@@ -317,27 +336,36 @@ async function handleEmailLink() {
     if (!state.token) say('Log in to choose which emails you get');
     return;
   }
-  const u = location.hash.match(/^#unsubscribe=([0-9A-Za-z_.]+)$/);
+  const u = location.hash.match(/^#unsubscribe=([0-9A-Za-z_.-]+)$/);
   if (u) {
     history.replaceState(null, '', location.pathname);
     document.querySelector('#tabs button[data-tab="account"]')?.click();
     // Ask first: mail scanners open links, and only a person should unsubscribe.
-    const kind = u[1].split('.')[1] || '';
+    const parts = u[1].split('.');
+    const kind = (parts[0] === 'v2' ? parts[2] : parts[1]) || '';
     $('#unsubscribe-text').textContent = `Stop emails of the kind "${kind.toLowerCase().replaceAll('_', ' ')}"?`;
     $('#unsubscribe').hidden = false;
     $('#unsubscribe-confirm').onclick = async () => {
       try {
-        const r = await api('/api/notifications/unsubscribe?token=' + encodeURIComponent(u[1]), { method: 'POST' });
+        // In the body, not the URL, so proxy access logs never record the token.
+        const res = await fetch('/api/notifications/unsubscribe', { method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token: u[1] }) });
+        const r = await res.json();
+        if (!res.ok) throw new Error(r.detail || r.title || res.statusText);
         $('#unsubscribe').hidden = true; say(`Unsubscribed: ${r.description}. You can turn it back on under Account.`);
       } catch (e) { say(e.message); }
     };
     return;
   }
-  const m = location.hash.match(/^#(reset-password|verify-email)=([A-Za-z0-9_-]+)$/);
+  const m = location.hash.match(/^#(reset-password|verify-email|revert-email)=([A-Za-z0-9_-]+)$/);
   if (!m) return;
   history.replaceState(null, '', location.pathname);
   document.querySelector('#tabs button[data-tab="account"]')?.click();
-  if (m[1] === 'verify-email') {
+  if (m[1] === 'revert-email') {
+    if (!confirm('Put this email address back on your account? Every session is logged out, and a link to choose a new password is sent to this address.')) return;
+    try { await api('/api/auth/email/revert', { method: 'POST', body: { token: m[2] } }); logout(); say('Address restored. Check this inbox for a link to set a new password.'); }
+    catch (e) { say(e.message); }
+  } else if (m[1] === 'verify-email') {
     try { await api('/api/auth/email/verify', { method: 'POST', body: { token: m[2] } }); say('Email confirmed'); loadProfile(); }
     catch (e) { say(e.message); }
   } else {

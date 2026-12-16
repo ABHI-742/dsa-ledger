@@ -68,7 +68,15 @@ public class CohortController {
     @Transactional(readOnly = true)
     public List<CohortView> mine(@AuthenticationPrincipal Jwt jwt) {
         long me = CurrentUser.id(jwt);
-        return cohorts.findForMember(me).stream().map(c -> view(c, me)).toList();
+        List<Cohort> mine = cohorts.findForMember(me);
+        if (mine.isEmpty()) {
+            return List.of();
+        }
+        java.util.Map<Long, Long> counts = new java.util.HashMap<>();
+        cohorts.memberCounts(mine.stream().map(Cohort::getId).toList())
+            .forEach(r -> counts.put(((Number) r[0]).longValue(), ((Number) r[1]).longValue()));
+        return mine.stream().map(c -> new CohortView(c.getId(), c.getName(), c.getJoinCode(), c.getOwnerId() == me,
+            counts.getOrDefault(c.getId(), 0L), c.getCreatedAt())).toList();
     }
 
     @PostMapping("/join")
@@ -85,7 +93,28 @@ public class CohortController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional
     public void leave(@PathVariable long id, @AuthenticationPrincipal Jwt jwt) {
-        cohorts.removeMember(id, CurrentUser.id(jwt));
+        long me = CurrentUser.id(jwt);
+        Cohort c = cohorts.lockById(id).filter(x -> cohorts.isMember(id, me))
+            .orElseThrow(() -> ApiException.notFound("cohort")); // 404 for non-members, as elsewhere
+        long members = cohorts.memberCount(id);
+        if (c.getOwnerId() == me && members > 1) {
+            throw ApiException.conflict("the owner cannot leave while others are members; delete the cohort instead");
+        }
+        if (members <= 1) {
+            cohorts.delete(c); // the last member out: nothing is left to keep
+        } else {
+            cohorts.removeMember(id, me);
+        }
+    }
+
+    /** The owner removes the cohort and its member list; members' own progress is untouched. */
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional
+    public void delete(@PathVariable long id, @AuthenticationPrincipal Jwt jwt) {
+        Cohort c = cohorts.lockById(id).filter(x -> x.getOwnerId() == CurrentUser.id(jwt))
+            .orElseThrow(() -> ApiException.notFound("cohort"));
+        cohorts.delete(c);
     }
 
     @GetMapping("/{id}/leaderboard")

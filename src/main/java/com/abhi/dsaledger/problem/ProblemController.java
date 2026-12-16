@@ -56,9 +56,11 @@ public class ProblemController {
 
     @GetMapping("/api/problems/{slug}")
     @Transactional(readOnly = true)
-    public ProblemView get(@PathVariable String slug) {
-        return problems.findBySlug(slug).map(p -> ProblemView.of(p, null))
-            .orElseThrow(() -> ApiException.notFound("problem"));
+    public ProblemView get(@PathVariable String slug, @AuthenticationPrincipal Jwt jwt) {
+        Problem p = problems.findBySlug(slug).orElseThrow(() -> ApiException.notFound("problem"));
+        Boolean mine = jwt == null ? null
+            : solved.solvedProblemIds(CurrentUser.id(jwt), List.of(p.getId())).contains(p.getId());
+        return ProblemView.of(p, mine);
     }
 
     @GetMapping("/api/topics")

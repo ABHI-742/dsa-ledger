@@ -1,0 +1,30 @@
+# Scrapes /actuator/prometheus on the management port (8081), which the public Service does not expose.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dsa-ledger-mgmt
+  labels:
+    app.kubernetes.io/name: dsa-ledger
+    app.kubernetes.io/component: metrics
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: dsa-ledger
+    app.kubernetes.io/component: api
+  ports:
+    - name: mgmt
+      port: 8081
+      targetPort: mgmt
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: dsa-ledger
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: metrics
+  endpoints:
+    - port: mgmt
+      path: /actuator/prometheus
+      interval: 30s

@@ -57,9 +57,17 @@ public class LectureController {
     private final ChunkStore chunks;
     private final SecurityAudit audit;
     private final LectureAgent agent;
+    private final com.abhi.dsaledger.ai.LlmClient llm;
+    private final com.abhi.dsaledger.usage.LlmUsage usage;
+
+    /** The answer's {@code fallback} when the caller's daily model budget is spent. */
+    public static final String DAILY_BUDGET_REACHED = "daily_ai_budget_reached";
 
     public LectureController(LectureService service, LectureRepository lectures, ChunkStore chunks,
-                             SecurityAudit audit, LectureAgent agent) {
+                             SecurityAudit audit, LectureAgent agent,
+                             com.abhi.dsaledger.ai.LlmClient llm, com.abhi.dsaledger.usage.LlmUsage usage) {
+        this.llm = llm;
+        this.usage = usage;
         this.service = service;
         this.lectures = lectures;
         this.chunks = chunks;
@@ -117,7 +125,16 @@ public class LectureController {
     @PostMapping("/api/lectures/ask")
     public LectureService.Answer ask(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody AskRequest req) {
         String question = req.question().trim();
-        return agent.enabled() ? agent.ask(question, req.lectureId(), req.topK(), CurrentUser.id(jwt))
-            : service.ask(question, req.lectureId(), req.topK());
+        long userId = CurrentUser.id(jwt);
+        if (!llm.enabled()) {
+            return service.ask(question, req.lectureId(), req.topK());
+        }
+        if (!usage.allows(userId)) {
+            return service.askWithoutModel(question, req.lectureId(), req.topK(), DAILY_BUDGET_REACHED);
+        }
+        try (var scope = usage.scope(userId, agent.enabled() ? "agent" : "ask")) {
+            return agent.enabled() ? agent.ask(question, req.lectureId(), req.topK(), userId)
+                : service.ask(question, req.lectureId(), req.topK());
+        }
     }
 }

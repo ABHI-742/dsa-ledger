@@ -81,10 +81,13 @@ public class AuthController {
     private final SecurityAudit audit;
     private final AccountEmails emails;
     private final RefreshCookie cookie;
+    private final org.springframework.transaction.support.TransactionTemplate registerTx;
 
     public AuthController(AppUserRepository users, PasswordEncoder passwordEncoder, PasswordAuthenticator authenticator,
                           TokenService tokens, RefreshTokenService refreshTokens, SecurityAudit audit,
-                          AccountEmails emails, RefreshCookie cookie) {
+                          AccountEmails emails, RefreshCookie cookie,
+                          org.springframework.transaction.PlatformTransactionManager txManager) {
+        this.registerTx = new org.springframework.transaction.support.TransactionTemplate(txManager);
         this.users = users;
         this.passwordEncoder = passwordEncoder;
         this.authenticator = authenticator;
@@ -97,13 +100,19 @@ public class AuthController {
 
     @PostMapping("/register")
     @ResponseStatus(HttpStatus.CREATED)
-    @Transactional
     public TokenResponse register(@Valid @RequestBody RegisterRequest req, HttpServletRequest http,
                                   HttpServletResponse response) {
         if (users.existsByUsernameIgnoreCase(req.username())) {
             throw ApiException.conflict("username already taken");
         }
-        AppUser user = new AppUser(req.username(), passwordEncoder.encode(req.password()), AppUser.Role.USER);
+        // Hashing takes a quarter of a second on purpose: do it before the transaction holds a pooled connection.
+        String hash = passwordEncoder.encode(req.password());
+        return registerTx.execute(status -> createAccount(req, hash, http, response));
+    }
+
+    private TokenResponse createAccount(RegisterRequest req, String hash, HttpServletRequest http,
+                                        HttpServletResponse response) {
+        AppUser user = new AppUser(req.username(), hash, AppUser.Role.USER);
         if (req.email() != null) {
             user.changeEmail(req.email());
         }

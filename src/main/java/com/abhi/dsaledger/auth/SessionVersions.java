@@ -1,11 +1,14 @@
 package com.abhi.dsaledger.auth;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 
 import com.abhi.dsaledger.config.DsaLedgerProperties;
+import com.abhi.dsaledger.config.ServerKeys;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,6 +32,10 @@ import org.springframework.stereotype.Component;
  * </ul>
  * If Redis is down, both checks go to the database. If a write to Redis fails, an old token can be accepted for
  * at most {@link #CACHE_TTL} (version) or until it expires (ended session).
+ *
+ * <p>Redis is a cache, not an authority: each cached "version:role" carries an HMAC under a {@link ServerKeys} key,
+ * which only the app holds. An entry someone wrote into Redis directly (to make an account ADMIN, say) fails the
+ * check, is counted, and is replaced from the database.
  */
 @Component
 public class SessionVersions {
@@ -61,13 +68,15 @@ public class SessionVersions {
     private final JdbcTemplate jdbc;
     private final MeterRegistry meters;
     private final Duration accessTtl;
+    private final ServerKeys keys;
 
     public SessionVersions(StringRedisTemplate redis, JdbcTemplate jdbc, MeterRegistry meters,
-                           DsaLedgerProperties props) {
+                           DsaLedgerProperties props, ServerKeys keys) {
         this.redis = redis;
         this.jdbc = jdbc;
         this.meters = meters;
         this.accessTtl = props.jwt().ttl();
+        this.keys = keys;
     }
 
     public State check(long userId, UUID session) {
@@ -81,8 +90,13 @@ public class SessionVersions {
             log.debug("Session state cache unavailable: {}", e.getMessage());
             return new State(load(userId), session != null && endedInDb(session));
         }
-        java.util.Optional<UserState> user = parse(values.get(0));
+        java.util.Optional<UserState> user = parse(userId, values.get(0));
         if (user.isEmpty()) {
+            if (values.get(0) != null) {
+                // Present but not ours (forged, or an older format): drop it so the database value replaces it.
+                meters.counter("dsaledger.auth.session_cache_rejected").increment();
+                deleteQuietly(versionKey(userId));
+            }
             user = load(userId);
             user.ifPresent(u -> publish(userId, u));
         }
@@ -92,7 +106,8 @@ public class SessionVersions {
     /** Called after the transaction that raised the version has committed. */
     public void publish(long userId, UserState state) {
         try {
-            redis.execute(SET_MAX, List.of(versionKey(userId)), state.version() + ":" + state.role(),
+            String value = state.version() + ":" + state.role();
+            redis.execute(SET_MAX, List.of(versionKey(userId)), value + ":" + mac(userId, value),
                 String.valueOf(state.version()), String.valueOf(CACHE_TTL.toMillis()));
         } catch (RuntimeException e) {
             log.debug("Could not cache token version for user {}: {}", userId, e.getMessage());
@@ -113,17 +128,41 @@ public class SessionVersions {
             (rs, i) -> new UserState(rs.getInt(1), rs.getString(2)), userId).stream().findFirst();
     }
 
-    private static java.util.Optional<UserState> parse(String cached) {
+    /** "version:role:mac"; empty when absent, malformed or not signed by us. */
+    java.util.Optional<UserState> parse(long userId, String cached) {
         if (cached == null) {
             return java.util.Optional.empty();
         }
-        int colon = cached.indexOf(':');
-        if (colon < 1) {
-            return java.util.Optional.empty(); // an entry in an older format: reload it
+        int last = cached.lastIndexOf(':');
+        int first = cached.indexOf(':');
+        if (first < 1 || last <= first) {
+            return java.util.Optional.empty();
         }
-        return java.util.Optional.of(new UserState(Integer.parseInt(cached.substring(0, colon)),
-            cached.substring(colon + 1)));
+        String value = cached.substring(0, last);
+        if (!MessageDigest.isEqual(mac(userId, value).getBytes(StandardCharsets.US_ASCII),
+                cached.substring(last + 1).getBytes(StandardCharsets.US_ASCII))) {
+            return java.util.Optional.empty();
+        }
+        try {
+            return java.util.Optional.of(new UserState(Integer.parseInt(value.substring(0, first)),
+                value.substring(first + 1)));
+        } catch (NumberFormatException e) {
+            return java.util.Optional.empty();
+        }
     }
+
+    private String mac(long userId, String value) {
+        return keys.mac("session-cache", userId + "|" + value);
+    }
+
+    private void deleteQuietly(String key) {
+        try {
+            redis.delete(key);
+        } catch (RuntimeException e) {
+            log.debug("Could not delete {}: {}", key, e.getMessage());
+        }
+    }
+
 
     /** Ended means no unrevoked token is left in the family. */
     private boolean endedInDb(UUID session) {

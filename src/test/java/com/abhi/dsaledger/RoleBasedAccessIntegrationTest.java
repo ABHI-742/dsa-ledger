@@ -123,7 +123,7 @@ class RoleBasedAccessIntegrationTest extends IntegrationTestBase {
                 return List.of(
                     new Case("job stats", get("/api/admin/jobs/stats"), 403, 200, 200),
                     new Case("dead jobs", get("/api/admin/jobs").param("status", "DEAD"), 403, 200, 200),
-                    new Case("retry unknown job", post("/api/admin/jobs/999999999/retry"), 403, 409, 409),
+                    new Case("retry unknown job", post("/api/admin/jobs/999999999/retry"), 403, 404, 404),
                     new Case("reindex lectures", post("/api/admin/lectures/reindex"), 403, 202, 202),
                     new Case("delete unknown lecture", delete("/api/admin/lectures/999999999"), 403, 404, 404),
                     new Case("import problems", jsonBody(post("/api/admin/problems/import"), problem), 403, 200, 200),
@@ -166,7 +166,7 @@ class RoleBasedAccessIntegrationTest extends IntegrationTestBase {
         mvc.perform(jsonBody(auth(post("/api/admin/problems/import"), mod.token()), List.of(Map.of("slug", slug,
             "title", "Audited", "difficulty", "MEDIUM", "topics", List.of("graph"))))).andExpect(status().isOk());
         mvc.perform(auth(delete("/api/admin/problems/" + slug), mod.token())).andExpect(status().isNoContent());
-        mvc.perform(auth(post("/api/admin/jobs/999999999/retry"), mod.token())).andExpect(status().isConflict());
+        mvc.perform(auth(post("/api/admin/jobs/999999999/retry"), mod.token())).andExpect(status().isNotFound());
 
         JsonNode events = body(mvc.perform(auth(get("/api/admin/security-events").param("userId", "" + mod.id()),
             adminToken())).andExpect(status().isOk()));

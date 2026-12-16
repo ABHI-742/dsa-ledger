@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 
 import com.abhi.dsaledger.config.DsaLedgerProperties;
+import com.abhi.dsaledger.config.IsolatedWrites;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -20,6 +21,8 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
@@ -29,8 +32,10 @@ import org.springframework.web.context.request.ServletRequestAttributes;
  * it can be queried (per user, per event type), kept for a fixed period, and protected from edits (a database
  * trigger refuses UPDATE on the table).
  *
- * <p>Each record is written in its own transaction ({@code REQUIRES_NEW}), so a failed login is recorded even
- * though the request ends in an exception and rolls back. A failure to write is logged and counted but never
+ * <p>Called outside a transaction, each record is written in a transaction of its own. Called inside one, it joins it
+ * through a savepoint (a failed write rolls back only itself) instead of taking a second pooled connection: with
+ * every pooled connection held by a caller waiting for its second, nobody could proceed. If that outer transaction
+ * rolls back, the record is written again on its own afterwards, so a refused request is still recorded. A failure to write is logged and counted but never
  * fails the user's request: losing availability of login because the audit table is unhappy would be worse.
  * Client IP, user agent and request ID are taken from the current request when there is one.
  */
@@ -46,11 +51,13 @@ public class SecurityAudit {
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
     private final MeterRegistry meters;
+    private final IsolatedWrites isolated;
     private final TransactionTemplate newTx;
     private final Duration retention;
 
     public SecurityAudit(JdbcTemplate jdbc, ObjectMapper json, MeterRegistry meters,
-                         PlatformTransactionManager txManager, DsaLedgerProperties props) {
+                         PlatformTransactionManager txManager, DsaLedgerProperties props, IsolatedWrites isolated) {
+        this.isolated = isolated;
         this.jdbc = jdbc;
         this.json = json;
         this.meters = meters;
@@ -73,30 +80,66 @@ public class SecurityAudit {
         HttpServletRequest request = currentRequest();
         String ip = request == null ? null : truncate(request.getRemoteAddr(), 64);
         String userAgent = request == null ? null : truncate(request.getHeader("User-Agent"), 200);
+        String detailJson;
         try {
-            String detailJson = details == null || details.isEmpty() ? null : json.writeValueAsString(details);
-            newTx.executeWithoutResult(s -> jdbc.update("""
-                INSERT INTO security_event (type, user_id, username, ip, user_agent, request_id, details)
-                VALUES (?, ?, ?, ?, ?, ?, ?::jsonb)
-                """, type.name(), userId, truncate(username, 40), ip, userAgent, MDC.get("requestId"), detailJson));
+            detailJson = details == null || details.isEmpty() ? null : json.writeValueAsString(details);
+        } catch (JsonProcessingException e) {
+            detailJson = null;
+        }
+        String requestId = MDC.get("requestId");
+        String name = truncate(username, 40);
+        String detail = detailJson;
+        Runnable insert = () -> jdbc.update("""
+            INSERT INTO security_event (type, user_id, username, ip, user_agent, request_id, details)
+            VALUES (?, ?, ?, ?, ?, ?, ?::jsonb)
+            """, type.name(), userId, name, ip, userAgent, requestId, detail);
+        boolean inOuter = TransactionSynchronizationManager.isActualTransactionActive()
+            && TransactionSynchronizationManager.isSynchronizationActive();
+        if (write(isolated::run, insert, type, userId) && inOuter) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status == STATUS_ROLLED_BACK) {
+                        write(work -> newTx.executeWithoutResult(s -> work.run()), insert, type, userId);
+                    }
+                }
+            });
+        }
+    }
+
+    private boolean write(java.util.function.Consumer<Runnable> tx, Runnable insert, SecurityEventType type,
+                          Long userId) {
+        try {
+            tx.accept(insert);
             meters.counter("dsaledger.audit.events", "type", type.name()).increment();
-        } catch (JsonProcessingException | RuntimeException e) {
+            return true;
+        } catch (RuntimeException e) {
             meters.counter("dsaledger.audit.write_failures").increment();
             log.error("Could not write security event {} for user {}: {}", type, userId, e.getMessage());
+            return false;
         }
     }
 
     /** Newest first. Any filter may be null. */
     public List<Event> find(Long userId, String type, int limit) {
+        return find(userId, type, null, limit);
+    }
+
+    /**
+     * Newest first; with {@code before} (the id of the last event of the previous page), the page after it.
+     * Keyset paging: every page is an index range, however deep.
+     */
+    public List<Event> find(Long userId, String type, Long before, int limit) {
         return jdbc.query("""
             SELECT id, occurred_at, type, user_id, username, ip, user_agent, request_id, details::text
             FROM security_event
             WHERE (?::bigint IS NULL OR user_id = ?) AND (?::varchar IS NULL OR type = ?)
-            ORDER BY occurred_at DESC, id DESC LIMIT ?
+              AND (?::bigint IS NULL OR id < ?)
+            ORDER BY id DESC LIMIT ?
             """, (rs, i) -> new Event(rs.getLong(1), rs.getTimestamp(2).toInstant(), rs.getString(3),
                 (Long) rs.getObject(4), rs.getString(5), rs.getString(6), rs.getString(7), rs.getString(8),
                 parse(rs.getString(9))),
-            userId, userId, type, type, Math.max(1, Math.min(limit, 500)));
+            userId, userId, type, type, before, before, Math.max(1, Math.min(limit, 500)));
     }
 
     @Scheduled(cron = "0 17 4 * * *")

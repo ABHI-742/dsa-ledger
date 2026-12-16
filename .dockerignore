@@ -3,3 +3,15 @@ target/
 .github/
 .env
 *.log
+# Not part of the build (and large):
+docs/
+deploy/
+splitpay/
+site/
+claimlens/
+older/
+avatar-dl/
+*.txt
+*.pdf
+*.md
+!README.md

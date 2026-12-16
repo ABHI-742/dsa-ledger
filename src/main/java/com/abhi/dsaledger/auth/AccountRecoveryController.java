@@ -61,6 +61,13 @@ public class AccountRecoveryController {
         recovery.verifyEmail(req.token());
     }
 
+    /** The link in the "your address changed" email, sent to the previous address. */
+    @PostMapping("/api/auth/email/revert")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void revertEmail(@Valid @RequestBody VerifyRequest req) {
+        recovery.revertEmail(req.token());
+    }
+
     @PutMapping("/api/me/email")
     @ResponseStatus(HttpStatus.ACCEPTED)
     public Map<String, Object> changeEmail(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody EmailChange req) {

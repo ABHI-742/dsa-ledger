@@ -33,13 +33,24 @@ import org.springframework.web.util.ContentCachingResponseWrapper;
  * the first is still running is a 409. 5xx responses are not stored, so the client can retry those.
  *
  * <p>Runs after the security chain (it needs the user), as an ordinary servlet filter.
+ *
+ * <p>Responses that carry credentials (new access or refresh tokens, a session cookie) are never stored: the
+ * table would hold live tokens in plain text, and replaying an already-rotated refresh token would end the
+ * session as token reuse. Those routes are skipped, and any other response with a token in it releases the key.
+ * A key whose first request never finished (its replica died) is taken over after {@link #ABANDONED}.
  */
 @Component
 public class IdempotencyFilter extends OncePerRequestFilter {
 
     static final String HEADER = "Idempotency-Key";
 
-    private record Stored(String requestHash, Integer status, String contentType, String body) {
+    /** How long a key may stay "in progress" before a retry may take it over. */
+    static final java.time.Duration ABANDONED = java.time.Duration.ofMinutes(2);
+
+    /** Routes whose responses carry credentials. */
+    private static final List<String> CREDENTIAL_ROUTES = List.of("/api/auth/", "/api/me/password");
+
+    private record Stored(String requestHash, Integer status, String contentType, String body, String headers) {
     }
 
     private final JdbcTemplate jdbc;
@@ -54,7 +65,11 @@ public class IdempotencyFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !"POST".equals(request.getMethod()) || request.getHeader(HEADER) == null;
+        if (!"POST".equals(request.getMethod()) || request.getHeader(HEADER) == null) {
+            return true;
+        }
+        String path = request.getRequestURI();
+        return CREDENTIAL_ROUTES.stream().anyMatch(path::startsWith);
     }
 
     @Override
@@ -78,7 +93,7 @@ public class IdempotencyFilter extends OncePerRequestFilter {
             INSERT INTO idempotency_key (user_id, idem_key, method, path, request_hash)
             VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
             """, userId, key, request.getMethod(), request.getRequestURI(), hash);
-        if (inserted == 0) {
+        if (inserted == 0 && takeOver(userId, key, hash) == 0) {
             replay(userId, key, hash, request, response);
             return;
         }
@@ -87,10 +102,12 @@ public class IdempotencyFilter extends OncePerRequestFilter {
         boolean stored = false;
         try {
             chain.doFilter(req, res);
-            if (res.getStatus() < 500) {
-                jdbc.update("UPDATE idempotency_key SET status = ?, content_type = ?, body = ? WHERE user_id = ? AND idem_key = ?",
-                    res.getStatus(), res.getContentType(),
-                    new String(res.getContentAsByteArray(), StandardCharsets.UTF_8), userId, key);
+            if (res.getStatus() < 500 && !carriesCredentials(res)) {
+                jdbc.update("""
+                    UPDATE idempotency_key SET status = ?, content_type = ?, body = ?, headers = ?
+                    WHERE user_id = ? AND idem_key = ?
+                    """, res.getStatus(), res.getContentType(),
+                    new String(res.getContentAsByteArray(), StandardCharsets.UTF_8), replayedHeaders(res), userId, key);
                 stored = true;
             }
         } finally {
@@ -101,11 +118,48 @@ public class IdempotencyFilter extends OncePerRequestFilter {
         }
     }
 
+    /** Response headers a repeat must see again; never Set-Cookie or anything request-specific. */
+    static final java.util.Set<String> REPLAYED_HEADERS = java.util.Set.of("Location", "Retry-After", "ETag");
+
+    private static String replayedHeaders(HttpServletResponse res) {
+        StringBuilder out = new StringBuilder();
+        for (String name : REPLAYED_HEADERS) {
+            String value = res.getHeader(name);
+            if (value != null && value.indexOf('\n') < 0 && value.indexOf('\r') < 0) {
+                out.append(name).append(": ").append(value).append('\n');
+            }
+        }
+        return out.isEmpty() ? null : out.toString();
+    }
+
+    /** Claims a key whose first request (same body) has been "in progress" longer than {@link #ABANDONED}. */
+    private int takeOver(long userId, String key, String hash) {
+        int taken = jdbc.update("""
+            UPDATE idempotency_key SET created_at = now()
+            WHERE user_id = ? AND idem_key = ? AND request_hash = ? AND status IS NULL
+              AND created_at < now() - make_interval(secs => ?)
+            """, userId, key, hash, ABANDONED.toSeconds());
+        if (taken > 0) {
+            meters.counter("dsaledger.idempotency", "outcome", "taken_over").increment();
+        }
+        return taken;
+    }
+
+    private static boolean carriesCredentials(ContentCachingResponseWrapper res) {
+        if (res.getHeader("Set-Cookie") != null) {
+            return true;
+        }
+        String body = new String(res.getContentAsByteArray(), StandardCharsets.UTF_8);
+        return body.contains("\"refreshToken\"") || body.contains("\"accessToken\"");
+    }
+
     private void replay(long userId, String key, String hash, HttpServletRequest request, HttpServletResponse response)
         throws IOException {
         List<Stored> rows = jdbc.query("""
-            SELECT request_hash, status, content_type, body FROM idempotency_key WHERE user_id = ? AND idem_key = ?
-            """, (rs, i) -> new Stored(rs.getString(1), (Integer) rs.getObject(2), rs.getString(3), rs.getString(4)),
+            SELECT request_hash, status, content_type, body, headers FROM idempotency_key
+            WHERE user_id = ? AND idem_key = ?
+            """, (rs, i) -> new Stored(rs.getString(1), (Integer) rs.getObject(2), rs.getString(3), rs.getString(4),
+                rs.getString(5)),
             userId, key);
         if (rows.isEmpty()) { // the first request failed with a 5xx and released the key just now
             problem(request, response, HttpStatus.CONFLICT, "a request with this " + HEADER + " just failed; retry");
@@ -123,6 +177,14 @@ public class IdempotencyFilter extends OncePerRequestFilter {
             meters.counter("dsaledger.idempotency", "outcome", "replayed").increment();
             response.setStatus(s.status());
             response.setHeader("Idempotent-Replayed", "true");
+            if (s.headers() != null) {
+                s.headers().lines().forEach(line -> {
+                    int colon = line.indexOf(": ");
+                    if (colon > 0 && REPLAYED_HEADERS.contains(line.substring(0, colon))) {
+                        response.setHeader(line.substring(0, colon), line.substring(colon + 2));
+                    }
+                });
+            }
             if (s.contentType() != null) {
                 response.setContentType(s.contentType());
             }

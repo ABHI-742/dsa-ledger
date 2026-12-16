@@ -24,9 +24,11 @@ public class ProgressReports {
     private final ProblemRepository problems;
     private final SolvedProblemRepository solved;
     private final UserTimeZones zones;
-    private final Clock clock = Clock.systemUTC();
+    private final Clock clock;
 
-    public ProgressReports(ProblemRepository problems, SolvedProblemRepository solved, UserTimeZones zones) {
+    public ProgressReports(ProblemRepository problems, SolvedProblemRepository solved, UserTimeZones zones,
+                           Clock clock) {
+        this.clock = clock;
         this.problems = problems;
         this.solved = solved;
         this.zones = zones;

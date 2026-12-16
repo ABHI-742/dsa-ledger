@@ -80,6 +80,7 @@ public class ObservedLlmClient implements LlmClient {
             count("input", reply.usage().input());
             count("output", reply.usage().output());
             count("cache_read", reply.usage().cacheRead());
+            LlmCallScope.record(delegate.name(), reply.usage());
             return reply;
         });
     }
