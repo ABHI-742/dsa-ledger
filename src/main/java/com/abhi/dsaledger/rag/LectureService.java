@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.rag;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -21,7 +23,7 @@ import com.abhi.dsaledger.rag.HybridRetriever.Hit;
 import com.abhi.dsaledger.rag.TranscriptChunker.Chunk;
 import com.abhi.dsaledger.web.ApiException;
 import com.abhi.dsaledger.web.WebUrls;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.observation.Observation;
@@ -45,8 +47,10 @@ public class LectureService {
      * where a search did not find it), so a client can see why it ranked where it did; {@code rerankScore} is
      * the cross-encoder's logit, when a reranker ordered the passages.
      */
-    public record Source(int n, long lectureId, String title, int startSeconds, String timestamp, String link,
-                         double score, Double similarity, Integer vectorRank, Integer textRank, Double rerankScore,
+    public record Source(int n, long lectureId, String title, int startSeconds, String timestamp,
+                         @Nullable String link,
+                         double score, @Nullable Double similarity, @Nullable Integer vectorRank,
+                         @Nullable Integer textRank, @Nullable Double rerankScore,
                          String excerpt) {
     }
 
@@ -66,14 +70,15 @@ public class LectureService {
      * @param groundedness how much of a generated answer the passages support (generated and agent answers)
      */
     public record Answer(String answer, String mode, String retrieval, String provider, List<Source> sources,
-                         List<ToolStep> toolCalls, boolean cached, String fallback, boolean truncated,
-                         Confidence confidence, Citations citations, Groundedness.Result groundedness) {
+                         List<ToolStep> toolCalls, boolean cached, @Nullable String fallback, boolean truncated,
+                         @Nullable Confidence confidence, @Nullable Citations citations,
+                         Groundedness.@Nullable Result groundedness) {
         public Answer(String answer, String mode, String retrieval, String provider, List<Source> sources) {
             this(answer, mode, retrieval, provider, sources, List.of(), false, null, false);
         }
 
         public Answer(String answer, String mode, String retrieval, String provider, List<Source> sources,
-                      List<ToolStep> toolCalls, boolean cached, String fallback, boolean truncated) {
+                      List<ToolStep> toolCalls, boolean cached, @Nullable String fallback, boolean truncated) {
             this(answer, mode, retrieval, provider, sources, toolCalls, cached, fallback, truncated, null, null, null);
         }
 
@@ -87,7 +92,8 @@ public class LectureService {
                 truncated, confidence, citations, groundedness);
         }
 
-        Answer withChecks(Confidence confidence, Citations citations, Groundedness.Result groundedness) {
+        Answer withChecks(Confidence confidence, @Nullable Citations citations,
+                          Groundedness.@Nullable Result groundedness) {
             return new Answer(answer, mode, retrieval, provider, sources, toolCalls, cached, fallback, truncated,
                 confidence, citations, groundedness);
         }
@@ -146,7 +152,7 @@ public class LectureService {
     private final RagCache cache;
     private final ObservationRegistry observations;
     private final double minConfidence;
-    private final Groundedness groundedness;
+    private final @Nullable Groundedness groundedness;
 
     public LectureService(LectureRepository lectures, ChunkStore chunks, EmbeddingClient embeddings, LlmClient llm,
                           Reranker reranker, DsaLedgerProperties props, MeterRegistry meters, TransactionTemplate tx,
@@ -186,7 +192,8 @@ public class LectureService {
     }
 
     /** {@code requestedBy}: the staff member told when indexing finishes or fails (null: no one). */
-    public Submitted submit(String title, String videoUrl, Set<String> topics, String transcript, Long requestedBy) {
+    public Submitted submit(String title, String videoUrl, Set<String> topics, String transcript,
+                            @Nullable Long requestedBy) {
         if (TranscriptParser.parse(transcript).isEmpty()) {
             throw ApiException.badRequest("transcript has no text");
         }
@@ -210,7 +217,7 @@ public class LectureService {
     }
 
     /** {@code requestedBy} is told about lectures that fail to re-index (not about each one that succeeds). */
-    public Reindex reindexStale(Long requestedBy) {
+    public Reindex reindexStale(@Nullable Long requestedBy) {
         List<Long> queued = new ArrayList<>();
         List<Long> skipped = new ArrayList<>();
         for (Lecture l : lectures.findAll()) {
@@ -228,7 +235,7 @@ public class LectureService {
         return new Reindex(embeddings.name(), queued, skipped);
     }
 
-    private long enqueueIndex(long lectureId, Long requestedBy, boolean reindex) {
+    private long enqueueIndex(long lectureId, @Nullable Long requestedBy, boolean reindex) {
         Map<String, Object> payload = new java.util.HashMap<>(Map.of("lectureId", lectureId, "reindex", reindex));
         if (requestedBy != null) {
             payload.put("requestedBy", requestedBy);
@@ -309,7 +316,7 @@ public class LectureService {
     }
 
     /** Called when indexing is given up on. A lecture that already has chunks keeps serving them. */
-    public void markFailed(long lectureId, String error) {
+    public void markFailed(long lectureId, @Nullable String error) {
         tx.executeWithoutResult(s -> lectures.findById(lectureId).ifPresent(l -> {
             if (chunks.countForLecture(lectureId) > 0) {
                 l.recordReindexError(error);
@@ -442,7 +449,7 @@ public class LectureService {
      * The extractive answer, marked with why the configured LLM was not used: llm_error (failure or open
      * circuit), time_budget or truncated. Counted as dsaledger.rag.llm_fallbacks{reason}.
      */
-    public Answer fallback(String question, List<Source> sources, String reason, String detail) {
+    public Answer fallback(String question, List<Source> sources, String reason, @Nullable String detail) {
         log.warn("Answering extractively ({}): {}", reason, detail);
         meters.counter("dsaledger.rag.llm_fallbacks", "reason", reason).increment();
         String text = sources.isEmpty() ? NO_MATCH : extractive(question, sources);
@@ -451,7 +458,7 @@ public class LectureService {
     }
 
     /** Validates a question and returns the k to use. */
-    public int checkQuestion(String question, Long lectureId, Integer topK) {
+    public int checkQuestion(String question, @Nullable Long lectureId, @Nullable Integer topK) {
         if (lectureId != null && !lectures.existsById(lectureId)) {
             throw ApiException.notFound("lecture");
         }
@@ -466,7 +473,7 @@ public class LectureService {
      * ranking metrics: dsaledger.rag.retrievals{mode, outcome}, dsaledger.rag.top_similarity (best cosine
      * similarity among the hits) and dsaledger.rag.agreement (share of hits both searches found; hybrid only).
      */
-    public List<Source> search(String query, Long lectureId, int k) {
+    public List<Source> search(String query, @Nullable Long lectureId, int k) {
         return Observation.createNotStarted("dsaledger.rag.retrieve", observations)
             .contextualName("rag retrieve")
             .lowCardinalityKeyValue("mode", retrievalMode())
@@ -579,7 +586,7 @@ public class LectureService {
     }
 
     /** A deep link to the moment in the video; null without a URL, or for one that is not http(s). */
-    static String link(String videoUrl, int seconds) {
+    static @Nullable String link(@Nullable String videoUrl, int seconds) {
         if (!WebUrls.isSafe(videoUrl)) {
             return null;
         }

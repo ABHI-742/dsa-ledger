@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.leaderboard;
 
+import org.jspecify.annotations.Nullable;
+
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -15,7 +17,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations.TypedTuple;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 
 /**
@@ -38,7 +40,7 @@ public class LeaderboardService {
     public record Board(String source, List<Entry> entries) {
     }
 
-    public record MyRank(String source, Integer rank, int score, long ranked) {
+    public record MyRank(String source, @Nullable Integer rank, int score, long ranked) {
     }
 
     private static final Logger log = LoggerFactory.getLogger(LeaderboardService.class);
@@ -49,11 +51,11 @@ public class LeaderboardService {
         """;
     private static final String ORDER = " ORDER BY s.score DESC, s.last_solved_at ASC, s.user_id ASC";
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final StringRedisTemplate redis;
     private final MeterRegistry meters;
 
-    public LeaderboardService(JdbcTemplate jdbc, StringRedisTemplate redis, MeterRegistry meters) {
+    public LeaderboardService(JdbcClient jdbc, StringRedisTemplate redis, MeterRegistry meters) {
         this.jdbc = jdbc;
         this.redis = redis;
         this.meters = meters;
@@ -65,8 +67,8 @@ public class LeaderboardService {
             if (top == null) {
                 throw new IllegalStateException("null reply");
             }
-            if (top.isEmpty() && Boolean.TRUE.equals(jdbc.queryForObject(
-                    "SELECT EXISTS (SELECT 1 FROM user_score)", Boolean.class))) {
+            if (top.isEmpty() && Boolean.TRUE.equals(jdbc.sql("SELECT EXISTS (SELECT 1 FROM user_score)")
+                .query(Boolean.class).single())) {
                 // The index is gone (Redis restarted without persistence) but scores exist: answer from Postgres
                 // until the reconciler rebuilds it, rather than showing an empty board.
                 throw new IllegalStateException("index empty");
@@ -83,12 +85,14 @@ public class LeaderboardService {
             return new Board("redis", rank(ordered));
         } catch (RuntimeException e) {
             fallback("global", e);
-            return new Board("postgres", rank(jdbc.query(ROW + ORDER + " LIMIT ?", LeaderboardService::entry, limit)));
+            return new Board("postgres",
+                rank(jdbc.sql(ROW + ORDER + " LIMIT ?").param(limit).query(LeaderboardService::entry).list()));
         }
     }
 
     public MyRank myRank(long userId) {
-        Integer score = jdbc.query("SELECT score FROM user_score WHERE user_id = ?", (rs, i) -> rs.getInt(1), userId)
+        Integer score = jdbc.sql("SELECT score FROM user_score WHERE user_id = ?").param(userId)
+            .query((rs, i) -> rs.getInt(1)).list()
             .stream().findFirst().orElse(null);
         try {
             Long total = redis.opsForZSet().zCard(LeaderboardIndex.KEY);
@@ -111,8 +115,8 @@ public class LeaderboardService {
     }
 
     public List<Entry> cohort(long cohortId, int limit) {
-        return rank(jdbc.query(ROW + " JOIN cohort_member cm ON cm.user_id = s.user_id AND cm.cohort_id = ?" + ORDER
-            + " LIMIT ?", LeaderboardService::entry, cohortId, limit));
+        return rank(jdbc.sql(ROW + " JOIN cohort_member cm ON cm.user_id = s.user_id AND cm.cohort_id = ?" + ORDER
+            + " LIMIT ?").param(cohortId).param(limit).query(LeaderboardService::entry).list());
     }
 
     private Map<Long, Entry> rowsFor(List<Long> ids) {
@@ -121,9 +125,9 @@ public class LeaderboardService {
         }
         Map<Long, Entry> out = new HashMap<>();
         String in = String.join(",", Collections.nCopies(ids.size(), "?"));
-        jdbc.query(ROW + " WHERE s.user_id IN (" + in + ")", rs -> {
+        jdbc.sql(ROW + " WHERE s.user_id IN (" + in + ")").params(ids).query(rs -> {
             out.put(rs.getLong(1), entry(rs, 0));
-        }, ids.toArray());
+        });
         return out;
     }
 
@@ -144,8 +148,7 @@ public class LeaderboardService {
     }
 
     private long count(String sql, Object... args) {
-        Long n = jdbc.queryForObject(sql, Long.class, args);
-        return n == null ? 0 : n;
+        return jdbc.sql(sql).params(args).query(Long.class).single(); // count(*) is never NULL
     }
 
     private void fallback(String op, RuntimeException e) {

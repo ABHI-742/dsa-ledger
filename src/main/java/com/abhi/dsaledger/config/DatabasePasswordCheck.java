@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.config;
 
+import org.jspecify.annotations.Nullable;
+
 import java.net.URI;
 import java.util.Set;
 
@@ -32,7 +34,7 @@ public class DatabasePasswordCheck {
         }
     }
 
-    static String host(String jdbcUrl) {
+    static @Nullable String host(@Nullable String jdbcUrl) {
         if (jdbcUrl == null || !jdbcUrl.startsWith("jdbc:")) {
             return null;
         }

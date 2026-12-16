@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.auth;
 
+import org.jspecify.annotations.Nullable;
+
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
@@ -44,7 +46,7 @@ public class RefreshCookie {
     static final String PATH = "/api/auth";
 
     private final boolean secure;
-    private final String appOrigin;
+    private final @Nullable String appOrigin;
 
     public RefreshCookie(SessionProperties session, DsaLedgerProperties props) {
         this.secure = session.cookieSecure();
@@ -66,7 +68,8 @@ public class RefreshCookie {
             return tokens;
         }
         Duration maxAge = Duration.between(Instant.now(), tokens.refreshTokenExpiresAt());
-        response.addHeader(HttpHeaders.SET_COOKIE, cookie(tokens.refreshToken(), maxAge).toString());
+        response.addHeader(HttpHeaders.SET_COOKIE,
+            cookie(java.util.Objects.requireNonNull(tokens.refreshToken()), maxAge).toString());
         return tokens.withoutRefreshToken();
     }
 
@@ -74,7 +77,7 @@ public class RefreshCookie {
      * The refresh token to use: from the JSON body if given (a token in the body cannot be forged by another
      * site), else from the cookie, after the CSRF checks. Empty when there is neither.
      */
-    public Optional<String> resolve(String fromBody, HttpServletRequest request) {
+    public Optional<String> resolve(@Nullable String fromBody, HttpServletRequest request) {
         if (fromBody != null && !fromBody.isBlank()) {
             return Optional.of(fromBody);
         }
@@ -98,7 +101,7 @@ public class RefreshCookie {
             .maxAge(maxAge.isNegative() ? Duration.ZERO : maxAge).build();
     }
 
-    private static String read(HttpServletRequest request) {
+    private static @Nullable String read(HttpServletRequest request) {
         Cookie[] cookies = request.getCookies();
         if (cookies == null) {
             return null;
@@ -125,7 +128,7 @@ public class RefreshCookie {
     }
 
     /** scheme://host:port, lower case, with the default port filled in; null if it is not an http(s) URL. */
-    static String origin(String url) {
+    static @Nullable String origin(@Nullable String url) {
         if (url == null || url.isBlank()) {
             return null;
         }

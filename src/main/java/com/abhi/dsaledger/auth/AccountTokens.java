@@ -10,7 +10,7 @@ import java.util.Optional;
 
 import com.abhi.dsaledger.config.ServerKeys;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,10 +30,10 @@ public class AccountTokens {
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final ServerKeys keys;
 
-    public AccountTokens(JdbcTemplate jdbc, ServerKeys keys) {
+    public AccountTokens(JdbcClient jdbc, ServerKeys keys) {
         this.jdbc = jdbc;
         this.keys = keys;
     }
@@ -48,19 +48,18 @@ public class AccountTokens {
     public String issueFor(long notificationId, long userId, Purpose purpose, String email, Duration ttl) {
         String token = keys.mac("account-token", notificationId + "|" + purpose.name());
         String hash = RefreshTokenService.hash(token);
-        Boolean already = jdbc.queryForObject(
-            "SELECT EXISTS (SELECT 1 FROM account_token WHERE notification_id = ? AND purpose = ? AND token_hash = ?)",
-            Boolean.class, notificationId, purpose.name(), hash);
+        Boolean already = jdbc.sql("SELECT EXISTS (SELECT 1 FROM account_token WHERE notification_id = ? AND purpose = ? AND token_hash = ?)")
+            .param(notificationId).param(purpose.name()).param(hash).query(Boolean.class).single();
         if (Boolean.TRUE.equals(already)) {
             return token;
         }
         cancel(userId, purpose);
-        jdbc.update("""
+        jdbc.sql("""
             INSERT INTO account_token (user_id, purpose, token_hash, email, expires_at, notification_id)
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT (notification_id, purpose) WHERE notification_id IS NOT NULL DO UPDATE
                 SET token_hash = EXCLUDED.token_hash, used_at = NULL, expires_at = EXCLUDED.expires_at
-            """, userId, purpose.name(), hash, email, Timestamp.from(Instant.now().plus(ttl)), notificationId);
+            """).param(userId).param(purpose.name()).param(hash).param(email).param(Timestamp.from(Instant.now().plus(ttl))).param(notificationId).update();
         return token;
     }
 
@@ -70,9 +69,9 @@ public class AccountTokens {
         byte[] bytes = new byte[32];
         RANDOM.nextBytes(bytes);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-        jdbc.update("""
+        jdbc.sql("""
             INSERT INTO account_token (user_id, purpose, token_hash, email, expires_at) VALUES (?, ?, ?, ?, ?)
-            """, userId, purpose.name(), RefreshTokenService.hash(token), email, Timestamp.from(Instant.now().plus(ttl)));
+            """).param(userId).param(purpose.name()).param(RefreshTokenService.hash(token)).param(email).param(Timestamp.from(Instant.now().plus(ttl))).update();
         return token;
     }
 
@@ -81,31 +80,30 @@ public class AccountTokens {
         if (token == null || token.length() > 100) {
             return Optional.empty();
         }
-        List<Token> rows = jdbc.query("""
+        List<Token> rows = jdbc.sql("""
             SELECT id, user_id, email FROM account_token
             WHERE token_hash = ? AND purpose = ? AND used_at IS NULL AND expires_at > now()
-            """, (rs, i) -> new Token(rs.getLong(1), rs.getLong(2), rs.getString(3)),
-            RefreshTokenService.hash(token), purpose.name());
+            """).param(RefreshTokenService.hash(token)).param(purpose.name()).query((rs, i) -> new Token(rs.getLong(1), rs.getLong(2), rs.getString(3))).list();
         return rows.stream().findFirst();
     }
 
     /** Uses the token up. False if another request used it first. */
     @Transactional
     public boolean consume(Token token) {
-        return jdbc.update("UPDATE account_token SET used_at = now() WHERE id = ? AND used_at IS NULL AND "
-            + "expires_at > now()", token.id()) == 1;
+        return jdbc.sql("UPDATE account_token SET used_at = now() WHERE id = ? AND used_at IS NULL AND "
+            + "expires_at > now()").param(token.id()).update() == 1;
     }
 
     /** Cancels the user's unused tokens for a purpose (a newer link was sent, or the address changed). */
     @Transactional
     public void cancel(long userId, Purpose purpose) {
-        jdbc.update("UPDATE account_token SET used_at = now() WHERE user_id = ? AND purpose = ? AND used_at IS NULL",
-            userId, purpose.name());
+        jdbc.sql("UPDATE account_token SET used_at = now() WHERE user_id = ? AND purpose = ? AND used_at IS NULL")
+            .param(userId).param(purpose.name()).update();
     }
 
     @Scheduled(cron = "0 23 3 * * *")
     @SchedulerLock(name = "account-token-purge")
     public void purgeExpired() {
-        jdbc.update("DELETE FROM account_token WHERE expires_at < now() - interval '7 days'");
+        jdbc.sql("DELETE FROM account_token WHERE expires_at < now() - interval '7 days'").update();
     }
 }

@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.web;
 
+import org.jspecify.annotations.Nullable;
+
 import java.lang.reflect.RecordComponent;
 
 import org.springframework.core.MethodParameter;
@@ -26,14 +28,16 @@ public class JobLocationHeader implements ResponseBodyAdvice<Object> {
     }
 
     @Override
-    public Object beforeBodyWrite(Object body, MethodParameter returnType, MediaType contentType,
+    public @Nullable Object beforeBodyWrite(@Nullable Object body, MethodParameter returnType, MediaType contentType,
                                   Class<? extends HttpMessageConverter<?>> converterType, ServerHttpRequest request,
                                   ServerHttpResponse response) {
         if (body != null && response instanceof ServletServerHttpResponse servlet
                 && servlet.getServletResponse().getStatus() == 202) {
             try {
-                Object id = jobIdOf(body.getClass()).getAccessor().invoke(body);
-                response.getHeaders().set(HttpHeaders.LOCATION, "/api/jobs/" + id);
+                RecordComponent jobId = jobIdOf(body.getClass());
+                if (jobId != null) {
+                    response.getHeaders().set(HttpHeaders.LOCATION, "/api/jobs/" + jobId.getAccessor().invoke(body));
+                }
             } catch (ReflectiveOperationException e) {
                 // no header: the body still carries the id
             }
@@ -41,7 +45,7 @@ public class JobLocationHeader implements ResponseBodyAdvice<Object> {
         return body;
     }
 
-    private static RecordComponent jobIdOf(Class<?> type) {
+    private static @Nullable RecordComponent jobIdOf(Class<?> type) {
         if (!type.isRecord()) {
             return null;
         }

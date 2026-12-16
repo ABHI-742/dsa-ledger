@@ -14,7 +14,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 /**
@@ -65,12 +65,12 @@ public class SessionVersions {
     }
 
     private final StringRedisTemplate redis;
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final MeterRegistry meters;
     private final Duration accessTtl;
     private final ServerKeys keys;
 
-    public SessionVersions(StringRedisTemplate redis, JdbcTemplate jdbc, MeterRegistry meters,
+    public SessionVersions(StringRedisTemplate redis, JdbcClient jdbc, MeterRegistry meters,
                            DsaLedgerProperties props, ServerKeys keys) {
         this.redis = redis;
         this.jdbc = jdbc;
@@ -124,8 +124,8 @@ public class SessionVersions {
 
     /** Reads the user's state from the database (after a change, before publishing it). */
     public java.util.Optional<UserState> load(long userId) {
-        return jdbc.query("SELECT token_version, role FROM app_user WHERE id = ?",
-            (rs, i) -> new UserState(rs.getInt(1), rs.getString(2)), userId).stream().findFirst();
+        return jdbc.sql("SELECT token_version, role FROM app_user WHERE id = ?").param(userId)
+            .query((rs, i) -> new UserState(rs.getInt(1), rs.getString(2))).list().stream().findFirst();
     }
 
     /** "version:role:mac"; empty when absent, malformed or not signed by us. */
@@ -166,9 +166,8 @@ public class SessionVersions {
 
     /** Ended means no unrevoked token is left in the family. */
     private boolean endedInDb(UUID session) {
-        Boolean live = jdbc.queryForObject(
-            "SELECT EXISTS (SELECT 1 FROM refresh_token WHERE family_id = ? AND revoked_at IS NULL)",
-            Boolean.class, session);
+        Boolean live = jdbc.sql("SELECT EXISTS (SELECT 1 FROM refresh_token WHERE family_id = ? AND revoked_at IS NULL)")
+            .param(session).query(Boolean.class).single();
         return !Boolean.TRUE.equals(live);
     }
 

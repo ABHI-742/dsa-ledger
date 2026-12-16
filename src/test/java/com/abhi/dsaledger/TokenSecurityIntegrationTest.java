@@ -16,7 +16,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 
 import com.abhi.dsaledger.config.JwtKeys;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import com.nimbusds.jose.JOSEObjectType;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
@@ -79,9 +79,9 @@ class TokenSecurityIntegrationTest extends IntegrationTestBase {
     void theJwksEndpointPublishesOnlyPublicKeys() throws Exception {
         JsonNode jwks = body(mvc.perform(get("/.well-known/jwks.json")).andExpect(status().isOk())
             .andExpect(header().string("Cache-Control", "max-age=300, public")));
-        assertThat(jwks.get("keys").get(0).get("kid").asText()).isEqualTo(keys.active().getKeyID());
-        assertThat(jwks.get("keys").get(0).get("kty").asText()).isEqualTo("RSA");
-        assertThat(jwks.get("keys").get(0).get("alg").asText()).isEqualTo("RS256");
+        assertThat(jwks.get("keys").get(0).get("kid").asString()).isEqualTo(keys.active().getKeyID());
+        assertThat(jwks.get("keys").get(0).get("kty").asString()).isEqualTo("RSA");
+        assertThat(jwks.get("keys").get(0).get("alg").asString()).isEqualTo("RS256");
         assertThat(jwks.get("keys").get(0).has("d")).as("private part").isFalse();
     }
 
@@ -162,22 +162,22 @@ class TokenSecurityIntegrationTest extends IntegrationTestBase {
         mvc.perform(auth(jsonBody(put("/api/admin/users/" + id + "/role"), Map.of("role", "ADMIN")), admin))
             .andExpect(status().isOk()).andExpect(jsonPath("$.role").value("ADMIN"));
         // The old token stops working; a refresh (the refresh token is still valid) carries the new role.
-        mvc.perform(auth(get("/api/me"), session.get("token").asText())).andExpect(status().isUnauthorized());
+        mvc.perform(auth(get("/api/me"), session.get("token").asString())).andExpect(status().isUnauthorized());
         JsonNode promoted = body(mvc.perform(jsonBody(post("/api/auth/refresh"),
-            Map.of("refreshToken", session.get("refreshToken").asText()))).andExpect(status().isOk()));
-        assertThat(promoted.get("role").asText()).isEqualTo("ADMIN");
-        mvc.perform(auth(get("/api/admin/jobs/stats"), promoted.get("token").asText())).andExpect(status().isOk());
+            Map.of("refreshToken", session.get("refreshToken").asString()))).andExpect(status().isOk()));
+        assertThat(promoted.get("role").asString()).isEqualTo("ADMIN");
+        mvc.perform(auth(get("/api/admin/jobs/stats"), promoted.get("token").asString())).andExpect(status().isOk());
 
         mvc.perform(auth(jsonBody(put("/api/admin/users/" + id + "/role"), Map.of("role", "USER")), admin))
             .andExpect(status().isOk());
-        mvc.perform(auth(get("/api/admin/jobs/stats"), promoted.get("token").asText()))
+        mvc.perform(auth(get("/api/admin/jobs/stats"), promoted.get("token").asString()))
             .andExpect(status().isUnauthorized());
         assertThat(jdbcForJobs.queryForObject(
             "SELECT count(*) FROM security_event WHERE user_id = ? AND type = 'ROLE_CHANGED'", Integer.class, id))
             .isEqualTo(2);
 
         mvc.perform(auth(jsonBody(put("/api/admin/users/" + id + "/role"), Map.of("role", "ADMIN")),
-            promoted.get("token").asText())).andExpect(status().isUnauthorized());
+            promoted.get("token").asString())).andExpect(status().isUnauthorized());
         mvc.perform(auth(jsonBody(put("/api/admin/users/999999999/role"), Map.of("role", "ADMIN")), admin))
             .andExpect(status().isNotFound());
         assertThat(List.of()).isEmpty();

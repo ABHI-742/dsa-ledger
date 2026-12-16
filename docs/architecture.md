@@ -59,7 +59,7 @@ flowchart TB
     IDEM --> DS["DispatcherServlet"]
     DS --> CTRL["Controller<br/>validates the body, reads the user from the JWT"]
     CTRL --> SVC["Service<br/>business rules, transaction boundary"]
-    SVC --> REPO["Repository<br/>JPA or JdbcTemplate"]
+    SVC --> REPO["Repository<br/>JPA or JdbcClient"]
     REPO --> PG[("PostgreSQL")]
     SVC -. "after commit" .-> RED[("Redis")]
     CTRL -- "exception" --> EH["ApiExceptionHandler<br/>RFC 9457 problem JSON with requestId"]
@@ -737,7 +737,7 @@ Answers built with a personal tool, fallback answers and cut-off answers are nev
 
 ## 8. Observability
 
-- **Traces:** every request is a span (OTLP export when `MANAGEMENT_OTLP_TRACING_ENDPOINT` is set; 10% sampled by default). LLM calls, tool calls and retrievals are child spans, and each LLM call is the parent of its HTTP client span.
+- **Traces:** every request is a span (OTLP export when `MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT` is set; 10% sampled by default). LLM calls, tool calls and retrievals are child spans, and each LLM call is the parent of its HTTP client span.
 - **Logs:** every line carries the request ID; errors return the same ID in their problem JSON.
 - **Metrics** at `/actuator/prometheus`, besides the HTTP, JVM, database pool and circuit-breaker metrics:
 
@@ -763,7 +763,7 @@ Prompts, questions and answers are never put in metrics, spans or logs. There ar
 
 Flyway owns the schema; JPA validates against it.
 
-**Connections.** One HikariCP pool per replica (`DB_POOL_SIZE`, default 10) serves both JPA repositories and the `JdbcTemplate` code (scores, the job queue, tokens, audit, chunks), inside the same transactions. Requests run on virtual threads, so the pool is the real concurrency limit: a request waits at most `DB_CONNECTION_TIMEOUT_MS` (5 s) for a connection, and every pooled connection has a Postgres `statement_timeout` (`DB_STATEMENT_TIMEOUT`, 30 s). Either limit is answered 503 with `Retry-After`. Flyway uses its own connection without the timeout, so a long index build can finish. `open-in-view` is off, so no connection is held while a response is written.
+**Connections.** One HikariCP pool per replica (`DB_POOL_SIZE`, default 10) serves both JPA repositories and the `JdbcClient` code (scores, the job queue, tokens, audit, chunks), inside the same transactions. Requests run on virtual threads, so the pool is the real concurrency limit: a request waits at most `DB_CONNECTION_TIMEOUT_MS` (5 s) for a connection, and every pooled connection has a Postgres `statement_timeout` (`DB_STATEMENT_TIMEOUT`, 30 s). Either limit is answered 503 with `Retry-After`. Flyway uses its own connection without the timeout, so a long index build can finish. `open-in-view` is off, so no connection is held while a response is written.
 
 | Migration | Adds |
 |---|---|

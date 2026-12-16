@@ -82,7 +82,7 @@ public class PasswordChangeService {
         if (!problems.isEmpty()) {
             throw new FieldErrorsException("newPassword", problems);
         }
-        String hash = encoder.encode(newPassword);
+        String hash = java.util.Objects.requireNonNull(encoder.encode(newPassword));
 
         record Changed(CredentialService.Ended ended, AuthController.TokenResponse session) {
         }

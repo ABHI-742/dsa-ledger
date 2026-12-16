@@ -3,7 +3,7 @@ package com.abhi.dsaledger.web;
 import java.io.IOException;
 import java.net.URI;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.MDC;

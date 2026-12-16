@@ -62,7 +62,8 @@ public class AdminBootstrap implements ApplicationRunner {
             throw new IllegalStateException("ADMIN_PASSWORD does not meet the password policy: it "
                 + String.join("; it ", problems));
         }
-        AppUser admin = new AppUser(username, passwordEncoder.encode(password), AppUser.Role.ADMIN);
+        AppUser admin = new AppUser(username, java.util.Objects.requireNonNull(passwordEncoder.encode(password)),
+            AppUser.Role.ADMIN);
         if (props.admin().requirePasswordChange()) {
             admin.requirePasswordChange();
         }

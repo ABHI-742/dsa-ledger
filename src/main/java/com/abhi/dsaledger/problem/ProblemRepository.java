@@ -6,7 +6,7 @@ import java.util.Optional;
 
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
-import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.jpa.repository.NativeQuery;
 
 public interface ProblemRepository extends JpaRepository<Problem, Long>, JpaSpecificationExecutor<Problem> {
 
@@ -19,6 +19,6 @@ public interface ProblemRepository extends JpaRepository<Problem, Long>, JpaSpec
         long getProblems();
     }
 
-    @Query(value = "SELECT topic, count(*) AS problems FROM problem_topic GROUP BY topic ORDER BY topic", nativeQuery = true)
+    @NativeQuery("SELECT topic, count(*) AS problems FROM problem_topic GROUP BY topic ORDER BY topic")
     List<TopicCount> topicCounts();
 }

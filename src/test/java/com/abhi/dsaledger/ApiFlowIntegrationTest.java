@@ -15,7 +15,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.util.List;
 import java.util.Map;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 
 class ApiFlowIntegrationTest extends IntegrationTestBase {
@@ -104,7 +104,7 @@ class ApiFlowIntegrationTest extends IntegrationTestBase {
         JsonNode cohort = body(mvc.perform(jsonBody(auth(post("/api/cohorts"), owner), Map.of("name", "Fall batch")))
             .andExpect(status().isCreated()));
         long id = cohort.get("id").asLong();
-        String code = cohort.get("joinCode").asText();
+        String code = cohort.get("joinCode").asString();
         assertThat(code).matches("[A-HJ-NP-Z2-9]{8}");
 
         mvc.perform(jsonBody(auth(post("/api/cohorts/join"), friend), Map.of("code", code.toLowerCase())))
@@ -119,7 +119,7 @@ class ApiFlowIntegrationTest extends IntegrationTestBase {
         JsonNode board = body(mvc.perform(auth(get("/api/cohorts/" + id + "/leaderboard"), owner))
             .andExpect(status().isOk()));
         assertThat(board).hasSize(1); // the owner has no solves yet; the outsider is not a member
-        assertThat(board.get(0).get("username").asText()).isEqualTo(usernameOf(friend));
+        assertThat(board.get(0).get("username").asString()).isEqualTo(usernameOf(friend));
 
         mvc.perform(auth(get("/api/cohorts/" + id + "/leaderboard"), outsider)).andExpect(status().isNotFound());
         mvc.perform(auth(get("/api/cohorts"), friend)).andExpect(jsonPath("$[0].name").value("Fall batch"));
@@ -184,7 +184,7 @@ class ApiFlowIntegrationTest extends IntegrationTestBase {
 
     private static JsonNode row(JsonNode board, String username) {
         for (JsonNode r : board) {
-            if (r.get("username").asText().equals(username)) {
+            if (r.get("username").asString().equals(username)) {
                 return r;
             }
         }

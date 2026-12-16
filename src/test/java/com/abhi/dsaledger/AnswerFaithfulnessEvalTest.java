@@ -17,7 +17,7 @@ import com.abhi.dsaledger.rag.HybridRetriever;
 import com.abhi.dsaledger.rag.HybridRetriever.Mode;
 import com.abhi.dsaledger.rag.TranscriptChunker;
 import com.abhi.dsaledger.rag.TranscriptParser;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -60,22 +60,22 @@ class AnswerFaithfulnessEvalTest extends IntegrationTestBase {
             for (JsonNode l : eval.get("lectures")) {
                 Long id = jdbc.queryForObject("""
                     INSERT INTO lecture (title, status, embedding_model) VALUES (?, 'READY', ?) RETURNING id
-                    """, Long.class, "faithfulness: " + l.get("title").asText(), minilm.name());
+                    """, Long.class, "faithfulness: " + l.get("title").asString(), minilm.name());
                 var chunks = chunker.chunk(TranscriptParser.parse(
-                    Files.readString(Path.of("samples", l.get("file").asText()))));
+                    Files.readString(Path.of("samples", l.get("file").asString()))));
                 store.insertAll(id, chunks, minilm.embed(chunks.stream().map(TranscriptChunker.Chunk::text).toList()));
                 ids.add(id);
             }
             HybridRetriever retriever = new HybridRetriever(store, minilm);
             for (JsonNode a : labelled.get("answers")) {
-                String q = a.get("q").asText();
+                String q = a.get("q").asString();
                 List<String> passages = retriever.retrieve(q, minilm.embed(List.of(q)).get(0), 4, ids, Mode.HYBRID)
                     .stream().map(h -> h.chunk().content()).toList();
                 for (String kind : scores.keySet()) {
-                    Groundedness.Result r = judge.score(a.get(kind).asText(), passages);
+                    Groundedness.Result r = judge.score(a.get(kind).asString(), passages);
                     scores.get(kind).add(r.score());
                     detail.append("| %s | %s | %.2f | %s |%n".formatted(q, kind, r.score(),
-                        judge.support(a.get(kind).asText(), passages).stream()
+                        judge.support(a.get(kind).asString(), passages).stream()
                             .map(c -> "%.2f/%.2f".formatted(c.similarity(), c.coverage())).toList()));
                 }
             }

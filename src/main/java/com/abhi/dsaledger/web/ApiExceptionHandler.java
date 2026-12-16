@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.web;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -123,7 +125,7 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 
     /** Body validation: one entry per broken rule, so a client can show each next to its field. */
     @Override
-    protected ResponseEntity<Object> handleMethodArgumentNotValid(MethodArgumentNotValidException e,
+    protected @Nullable ResponseEntity<Object> handleMethodArgumentNotValid(MethodArgumentNotValidException e,
                                                                   HttpHeaders headers, HttpStatusCode status,
                                                                   WebRequest request) {
         List<Map<String, String>> errors = e.getBindingResult().getFieldErrors().stream()
@@ -142,7 +144,7 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
      * body object: the same format, with the field prefixed by its list index, such as {@code [0].url}.
      */
     @Override
-    protected ResponseEntity<Object> handleHandlerMethodValidationException(HandlerMethodValidationException e,
+    protected @Nullable ResponseEntity<Object> handleHandlerMethodValidationException(HandlerMethodValidationException e,
                                                                             HttpHeaders headers,
                                                                             HttpStatusCode status,
                                                                             WebRequest request) {
@@ -169,7 +171,7 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 
     /** A chunked body that ran past {@link RequestSizeFilter}'s limit while Jackson was reading it: 413, not 400. */
     @Override
-    protected ResponseEntity<Object> handleHttpMessageNotReadable(HttpMessageNotReadableException e,
+    protected @Nullable ResponseEntity<Object> handleHttpMessageNotReadable(HttpMessageNotReadableException e,
                                                                   HttpHeaders headers, HttpStatusCode status,
                                                                   WebRequest request) {
         for (Throwable t = e; t != null; t = t.getCause()) {
@@ -183,7 +185,8 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 
     /** Every response this class builds, including Spring MVC's defaults, gets the request ID. */
     @Override
-    protected ResponseEntity<Object> handleExceptionInternal(Exception e, Object body, HttpHeaders headers,
+    protected @Nullable ResponseEntity<Object> handleExceptionInternal(Exception e, @Nullable Object body,
+                                                             HttpHeaders headers,
                                                              HttpStatusCode status, WebRequest request) {
         ResponseEntity<Object> response = super.handleExceptionInternal(e, body, headers, status, request);
         if (response != null && response.getBody() instanceof ProblemDetail pd
@@ -197,7 +200,7 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         return Map.of("field", f.getField(), "message", String.valueOf(f.getDefaultMessage()));
     }
 
-    static ProblemDetail problem(HttpStatus status, String detail) {
+    static ProblemDetail problem(HttpStatus status, @Nullable String detail) {
         ProblemDetail pd = ProblemDetail.forStatusAndDetail(status, detail);
         pd.setProperty("requestId", MDC.get("requestId"));
         return pd;

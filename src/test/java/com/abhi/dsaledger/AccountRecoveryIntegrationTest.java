@@ -13,7 +13,7 @@ import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 
 /** Email verification and forgotten-password reset, end to end through the mail job. */
@@ -59,12 +59,12 @@ class AccountRecoveryIntegrationTest extends IntegrationTestBase {
     @Test
     void registeringWithAnEmailSendsAVerificationLink() throws Exception {
         Account a = register(false);
-        mvc.perform(auth(get("/api/me"), a.session().get("token").asText()))
+        mvc.perform(auth(get("/api/me"), a.session().get("token").asString()))
             .andExpect(jsonPath("$.email").value(a.email())).andExpect(jsonPath("$.emailVerified").value(false));
         sendQueuedEmails();
         String token = lastToken(a.email(), "verify-email");
         mvc.perform(jsonBody(post("/api/auth/email/verify"), Map.of("token", token))).andExpect(status().isNoContent());
-        mvc.perform(auth(get("/api/me"), a.session().get("token").asText()))
+        mvc.perform(auth(get("/api/me"), a.session().get("token").asString()))
             .andExpect(jsonPath("$.emailVerified").value(true));
         mvc.perform(jsonBody(post("/api/auth/email/verify"), Map.of("token", token)))
             .andExpect(status().isBadRequest()).andExpect(jsonPath("$.detail").value("the link is invalid or has expired"));
@@ -84,7 +84,7 @@ class AccountRecoveryIntegrationTest extends IntegrationTestBase {
 
         mvc.perform(jsonBody(post("/api/auth/password-reset/confirm"), Map.of("token", token, "newPassword", NEW_PW)))
             .andExpect(status().isNoContent());
-        mvc.perform(auth(get("/api/me"), a.session().get("token").asText())).andExpect(status().isUnauthorized());
+        mvc.perform(auth(get("/api/me"), a.session().get("token").asString())).andExpect(status().isUnauthorized());
         mvc.perform(jsonBody(post("/api/auth/login"), Map.of("username", a.username(), "password", PW)))
             .andExpect(status().isUnauthorized());
         mvc.perform(jsonBody(post("/api/auth/login"), Map.of("username", a.username(), "password", NEW_PW)))
@@ -145,7 +145,7 @@ class AccountRecoveryIntegrationTest extends IntegrationTestBase {
         requestReset(a.email());
         sendQueuedEmails();
         String oldLink = lastToken(a.email(), "reset-password");
-        String token = a.session().get("token").asText();
+        String token = a.session().get("token").asString();
         String newEmail = "new-" + a.email();
 
         mvc.perform(auth(jsonBody(put("/api/me/email"), Map.of("email", newEmail, "currentPassword", "wrong-pass-1")),

@@ -4,30 +4,25 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import org.springframework.http.MediaType;
+import tools.jackson.databind.JsonNode;
 import org.springframework.web.client.RestClient;
 
 /** Any OpenAI-compatible POST {base}/embeddings endpoint. Asks for exactly {@code dimensions} so vectors fit the column. */
 public class OpenAiEmbeddingClient implements EmbeddingClient {
 
-    private final RestClient http;
+    private final OpenAiApi api;
     private final String model;
     private final int dimensions;
 
     public OpenAiEmbeddingClient(RestClient http, String model, int dimensions) {
-        this.http = http;
+        this.api = com.abhi.dsaledger.config.HttpServices.client(http, OpenAiApi.class);
         this.model = model;
         this.dimensions = dimensions;
     }
 
     @Override
     public List<float[]> embed(List<String> texts) {
-        JsonNode body = http.post().uri("/embeddings")
-            .contentType(MediaType.APPLICATION_JSON)
-            .body(Map.of("model", model, "input", texts, "dimensions", dimensions))
-            .retrieve()
-            .body(JsonNode.class);
+        JsonNode body = api.embeddings(Map.of("model", model, "input", texts, "dimensions", dimensions));
         JsonNode data = body == null ? null : body.path("data");
         if (data == null || !data.isArray() || data.size() != texts.size()) {
             throw new IllegalStateException("embedding response did not contain " + texts.size() + " vectors");

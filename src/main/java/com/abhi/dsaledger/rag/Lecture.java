@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.rag;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.Set;
@@ -45,7 +47,7 @@ public class Lecture {
     @Column(name = "embedding_model", nullable = false)
     private String embeddingModel = "none";
 
-    private String error;
+    private @Nullable String error;
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt = Instant.now();
@@ -69,17 +71,17 @@ public class Lecture {
         this.status = Status.PROCESSING;
     }
 
-    public void markFailed(String error) {
+    public void markFailed(@Nullable String error) {
         this.status = Status.FAILED;
         this.error = truncate(error);
     }
 
     /** A re-index failed but the old chunks still answer questions: stay READY, show the error. */
-    public void recordReindexError(String error) {
+    public void recordReindexError(@Nullable String error) {
         this.error = truncate(error);
     }
 
-    private static String truncate(String s) {
+    private static @Nullable String truncate(@Nullable String s) {
         return s == null ? null : s.substring(0, Math.min(300, s.length()));
     }
 
@@ -89,6 +91,6 @@ public class Lecture {
     public Set<String> getTopics() { return topics; }
     public Status getStatus() { return status; }
     public String getEmbeddingModel() { return embeddingModel; }
-    public String getError() { return error; }
+    public @Nullable String getError() { return error; }
     public Instant getCreatedAt() { return createdAt; }
 }

@@ -25,7 +25,7 @@ import com.abhi.dsaledger.rag.HybridRetriever.Hit;
 import com.abhi.dsaledger.rag.HybridRetriever.Mode;
 import com.abhi.dsaledger.rag.TranscriptChunker;
 import com.abhi.dsaledger.rag.TranscriptParser;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -86,10 +86,10 @@ class RetrievalEvalIntegrationTest extends IntegrationTestBase {
     void retrievalQuality() throws Exception {
         JsonNode spec = json.readTree(getClass().getResourceAsStream("/rag-eval.json"));
         List<Question> questions = new ArrayList<>();
-        spec.get("questions").forEach(n -> questions.add(new Question(n.get("q").asText(), n.get("lecture").asText(),
-            n.get("expect").asText(), n.get("kind").asText())));
+        spec.get("questions").forEach(n -> questions.add(new Question(n.get("q").asString(), n.get("lecture").asString(),
+            n.get("expect").asString(), n.get("kind").asString())));
         List<String> unanswerable = new ArrayList<>();
-        spec.get("unanswerable").forEach(n -> unanswerable.add(n.get("q").asText()));
+        spec.get("unanswerable").forEach(n -> unanswerable.add(n.get("q").asString()));
 
         boolean requireModels = "true".equalsIgnoreCase(System.getenv("DSALEDGER_REQUIRE_MODEL"));
         OnnxCrossEncoder crossEncoder = ModelFiles.rerankerPresent() || requireModels
@@ -205,11 +205,11 @@ class RetrievalEvalIntegrationTest extends IntegrationTestBase {
         for (JsonNode l : spec.get("lectures")) {
             Long id = jdbc.queryForObject("""
                 INSERT INTO lecture (title, status, embedding_model) VALUES (?, 'READY', ?) RETURNING id
-                """, Long.class, "eval: " + l.get("title").asText(), embedder.name());
+                """, Long.class, "eval: " + l.get("title").asString(), embedder.name());
             var chunks = chunker.chunk(TranscriptParser.parse(
-                Files.readString(Path.of("samples", l.get("file").asText()))));
+                Files.readString(Path.of("samples", l.get("file").asString()))));
             store.insertAll(id, chunks, embedder.embed(chunks.stream().map(TranscriptChunker.Chunk::text).toList()));
-            lectureIds.put(l.get("file").asText(), id);
+            lectureIds.put(l.get("file").asString(), id);
         }
         try {
             List<Set<Long>> relevant = new ArrayList<>();

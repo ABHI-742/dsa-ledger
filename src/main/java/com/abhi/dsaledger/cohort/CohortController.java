@@ -74,7 +74,7 @@ public class CohortController {
         }
         java.util.Map<Long, Long> counts = new java.util.HashMap<>();
         cohorts.memberCounts(mine.stream().map(Cohort::getId).toList())
-            .forEach(r -> counts.put(((Number) r[0]).longValue(), ((Number) r[1]).longValue()));
+            .forEach(r -> counts.put(r.getCohortId(), r.getMembers()));
         return mine.stream().map(c -> new CohortView(c.getId(), c.getName(), c.getJoinCode(), c.getOwnerId() == me,
             counts.getOrDefault(c.getId(), 0L), c.getCreatedAt())).toList();
     }

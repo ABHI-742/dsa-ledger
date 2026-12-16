@@ -80,7 +80,7 @@ services:
       LEETCODE_SYNC_ENABLED: ${LEETCODE_SYNC_ENABLED:-false}
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
       # Every request traced locally; production would sample (TRACING_SAMPLE_PROBABILITY, default 0.1).
-      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+      MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
       TRACING_SAMPLE_PROBABILITY: ${TRACING_SAMPLE_PROBABILITY:-1.0}
       # Offline by default. To use a real model, set e.g. LLM_PROVIDER=anthropic, LLM_MODEL, LLM_API_KEY.
       LLM_PROVIDER: ${LLM_PROVIDER:-none}

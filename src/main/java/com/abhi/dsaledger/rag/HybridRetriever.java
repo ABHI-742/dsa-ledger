@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.rag;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -38,8 +40,8 @@ public class HybridRetriever {
      * @param textRank   1-based rank in the full-text list, or null
      * @param rerankScore the cross-encoder's logit for this passage, or null without a reranker
      */
-    public record Hit(StoredChunk chunk, double score, Double similarity, Integer vectorRank, Integer textRank,
-                      Double rerankScore) {
+    public record Hit(StoredChunk chunk, double score, @Nullable Double similarity, @Nullable Integer vectorRank,
+                      @Nullable Integer textRank, @Nullable Double rerankScore) {
         /** Both searches found it: the hits hybrid retrieval is most sure of. */
         public boolean inBoth() {
             return vectorRank != null && textRank != null;
@@ -71,11 +73,13 @@ public class HybridRetriever {
      * @param queryVector the question already embedded with this retriever's embedder (null for TEXT)
      * @param lectureIds  restrict to these lectures, or null for all
      */
-    public List<Hit> retrieve(String question, float[] queryVector, int k, Collection<Long> lectureIds, Mode mode) {
+    public List<Hit> retrieve(String question, float @Nullable [] queryVector, int k,
+                              @Nullable Collection<Long> lectureIds, Mode mode) {
         int keep = reranker.enabled() ? Math.max(k, rerankCandidates) : k;
         int pool = Math.max(MIN_POOL, keep * POOL_FACTOR);
         List<Ranked> vector = mode == Mode.TEXT ? List.of()
-            : store.vectorRanking(queryVector, mode == Mode.VECTOR ? keep : pool, lectureIds, embeddings.name());
+            : store.vectorRanking(java.util.Objects.requireNonNull(queryVector),
+                mode == Mode.VECTOR ? keep : pool, lectureIds, embeddings.name());
         List<Ranked> text = mode == Mode.VECTOR ? List.of()
             : store.textRanking(question, mode == Mode.TEXT ? keep : pool, lectureIds);
 

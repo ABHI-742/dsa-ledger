@@ -14,7 +14,7 @@ import com.abhi.dsaledger.insights.UserTimeZones;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -36,11 +36,11 @@ public class NotificationScheduler {
     private record Candidate(long userId, String timeZone) {
     }
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final Notifications notifications;
     private final DsaLedgerProperties.Notifications config;
 
-    public NotificationScheduler(JdbcTemplate jdbc, Notifications notifications, DsaLedgerProperties props) {
+    public NotificationScheduler(JdbcClient jdbc, Notifications notifications, DsaLedgerProperties props) {
         this.jdbc = jdbc;
         this.notifications = notifications;
         this.config = props.notifications();
@@ -100,9 +100,8 @@ public class NotificationScheduler {
     }
 
     private int dueReviews(long userId, LocalDate today) {
-        Integer n = jdbc.queryForObject("SELECT count(*) FROM review_card WHERE user_id = ? AND due_on <= ?",
-            Integer.class, userId, java.sql.Date.valueOf(today));
-        return n == null ? 0 : n;
+        return jdbc.sql("SELECT count(*) FROM review_card WHERE user_id = ? AND due_on <= ?").param(userId)
+            .param(java.sql.Date.valueOf(today)).query(Integer.class).single();
     }
 
     /**
@@ -110,13 +109,13 @@ public class NotificationScheduler {
      * marked, so later runs skip it; members who join after that are not told.
      */
     void assignmentsDueSoon(Instant now) {
-        List<Map<String, Object>> due = jdbc.queryForList("""
+        List<Map<String, Object>> due = jdbc.sql("""
             SELECT a.id, a.title, a.due_at, c.name FROM cohort_assignment a JOIN cohort c ON c.id = a.cohort_id
             WHERE NOT a.due_soon_notified AND a.due_at > ? AND a.due_at <= ?
-            """, java.sql.Timestamp.from(now), java.sql.Timestamp.from(now.plus(java.time.Duration.ofDays(1))));
+            """).param(java.sql.Timestamp.from(now)).param(java.sql.Timestamp.from(now.plus(java.time.Duration.ofDays(1)))).query().listOfRows();
         for (Map<String, Object> a : due) {
-            long id = ((Number) a.get("id")).longValue();
-            List<Map<String, Object>> members = jdbc.queryForList("""
+            long id = ((Number) java.util.Objects.requireNonNull(a.get("id"))).longValue();
+            List<Map<String, Object>> members = jdbc.sql("""
                 SELECT m.user_id, count(*) FILTER (WHERE s.problem_id IS NULL) AS remaining
                 FROM cohort_assignment ca
                 JOIN cohort_member m ON m.cohort_id = ca.cohort_id
@@ -124,18 +123,20 @@ public class NotificationScheduler {
                 LEFT JOIN solved_problem s ON s.user_id = m.user_id AND s.problem_id = p.problem_id
                 WHERE ca.id = ?
                 GROUP BY m.user_id
-                """, id);
-            String dueAt = ((java.sql.Timestamp) a.get("due_at")).toInstant().toString();
+                """).param(id).query().listOfRows();
+            String dueAt = ((java.sql.Timestamp) java.util.Objects.requireNonNull(a.get("due_at"))).toInstant()
+                .toString();
             for (Map<String, Object> m : members) {
-                long remaining = ((Number) m.get("remaining")).longValue();
+                long remaining = ((Number) java.util.Objects.requireNonNull(m.get("remaining"))).longValue();
                 if (remaining > 0) {
-                    notifications.queue(((Number) m.get("user_id")).longValue(), NotificationType.ASSIGNMENT_DUE_SOON,
+                    notifications.queue(((Number) java.util.Objects.requireNonNull(m.get("user_id"))).longValue(),
+                        NotificationType.ASSIGNMENT_DUE_SOON,
                         Map.of("title", a.get("title"), "cohort", a.get("name"), "dueAt", dueAt,
                             "remaining", remaining),
                         Notifications.Key.once("assignment-due:" + id + ":" + m.get("user_id")));
                 }
             }
-            jdbc.update("UPDATE cohort_assignment SET due_soon_notified = true WHERE id = ?", id);
+            jdbc.sql("UPDATE cohort_assignment SET due_soon_notified = true WHERE id = ?").param(id).update();
         }
     }
 
@@ -151,25 +152,25 @@ public class NotificationScheduler {
     @Scheduled(cron = "0 37 4 * * *")
     @SchedulerLock(name = "notification-purge")
     public void purgeOld() {
-        int stranded = jdbc.update("""
+        int stranded = jdbc.sql("""
             UPDATE notification n SET status = 'FAILED', reason = 'no job left to send it'
             WHERE n.status = 'PENDING' AND n.created_at < now() - interval '1 day'
               AND NOT EXISTS (SELECT 1 FROM job j WHERE j.dedupe_key = 'notification:' || n.id
                                                     AND j.status IN ('QUEUED', 'RUNNING'))
-            """);
-        int n = jdbc.update("DELETE FROM notification WHERE status <> 'PENDING' AND created_at < ?",
-            Timestamp.from(Instant.now().minus(config.retention())));
+            """).update();
+        int n = jdbc.sql("DELETE FROM notification WHERE status <> 'PENDING' AND created_at < ?")
+            .param(Timestamp.from(Instant.now().minus(config.retention()))).update();
         log.info("Purged {} notifications older than {}; marked {} stranded ones failed", n, config.retention(),
             stranded);
     }
 
     private List<Candidate> optedIn(NotificationType type) {
-        return jdbc.query("""
+        return jdbc.sql("""
             SELECT u.id, u.time_zone FROM app_user u
             JOIN notification_preference p ON p.user_id = u.id AND p.type = ? AND p.enabled
             WHERE u.email IS NOT NULL AND u.email_verified_at IS NOT NULL
             ORDER BY u.id
-            """, (rs, i) -> new Candidate(rs.getLong(1), rs.getString(2)), type.name());
+            """).param(type.name()).query((rs, i) -> new Candidate(rs.getLong(1), rs.getString(2))).list();
     }
 
     private static ZoneId zone(Candidate c) {

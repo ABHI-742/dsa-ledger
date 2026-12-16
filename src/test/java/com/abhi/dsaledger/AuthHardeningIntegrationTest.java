@@ -10,7 +10,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.util.Map;
 import java.util.UUID;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 
 /** Rotating refresh tokens with reuse detection, logout, and Idempotency-Key replay. */
@@ -30,21 +30,21 @@ class AuthHardeningIntegrationTest extends IntegrationTestBase {
     void refreshRotatesTheTokenAndTheNewAccessTokenWorks() throws Exception {
         JsonNode first = register("rot");
         assertThat(first.get("expiresIn").asLong()).isEqualTo(900);
-        String r1 = first.get("refreshToken").asText();
+        String r1 = first.get("refreshToken").asString();
         assertThat(r1).hasSizeGreaterThanOrEqualTo(43); // 256 bits, base64url
 
         JsonNode second = body(refresh(r1).andExpect(status().isOk()));
-        String r2 = second.get("refreshToken").asText();
+        String r2 = second.get("refreshToken").asString();
         assertThat(r2).isNotEqualTo(r1);
-        mvc.perform(auth(get("/api/me"), second.get("token").asText())).andExpect(status().isOk())
-            .andExpect(jsonPath("$.username").value(first.get("username").asText()));
+        mvc.perform(auth(get("/api/me"), second.get("token").asString())).andExpect(status().isOk())
+            .andExpect(jsonPath("$.username").value(first.get("username").asString()));
         refresh(r2).andExpect(status().isOk());
     }
 
     @Test
     void reusingAnOldRefreshTokenRevokesTheWholeFamily() throws Exception {
-        String r1 = register("reuse").get("refreshToken").asText();
-        String r2 = body(refresh(r1).andExpect(status().isOk())).get("refreshToken").asText();
+        String r1 = register("reuse").get("refreshToken").asString();
+        String r2 = body(refresh(r1).andExpect(status().isOk())).get("refreshToken").asString();
 
         // An attacker replays the stolen r1: rejected, and the legitimate holder's r2 dies with it.
         refresh(r1).andExpect(status().isUnauthorized());
@@ -54,10 +54,10 @@ class AuthHardeningIntegrationTest extends IntegrationTestBase {
     @Test
     void logoutEndsTheSessionAndOtherSessionsSurvive() throws Exception {
         JsonNode reg = register("logout");
-        String laptop = reg.get("refreshToken").asText();
+        String laptop = reg.get("refreshToken").asString();
         String phone = body(mvc.perform(jsonBody(post("/api/auth/login"),
-            Map.of("username", reg.get("username").asText(), "password", "quiet-river-stone-42")))
-            .andExpect(status().isOk())).get("refreshToken").asText();
+            Map.of("username", reg.get("username").asString(), "password", "quiet-river-stone-42")))
+            .andExpect(status().isOk())).get("refreshToken").asString();
 
         mvc.perform(jsonBody(post("/api/auth/logout"), Map.of("refreshToken", laptop))).andExpect(status().isNoContent());
         refresh(laptop).andExpect(status().isUnauthorized());
@@ -75,7 +75,7 @@ class AuthHardeningIntegrationTest extends IntegrationTestBase {
             .header("Idempotency-Key", key)).andExpect(status().isCreated())
             .andExpect(header().string("Idempotent-Replayed", "true")));
         assertThat(b.get("id").asLong()).isEqualTo(a.get("id").asLong());
-        assertThat(b.get("joinCode").asText()).isEqualTo(a.get("joinCode").asText());
+        assertThat(b.get("joinCode").asString()).isEqualTo(a.get("joinCode").asString());
         mvc.perform(auth(get("/api/cohorts"), token)).andExpect(jsonPath("$.length()").value(1));
 
         // Same key, different body: refused rather than silently replaying the wrong answer.

@@ -1,7 +1,7 @@
 package com.abhi.dsaledger.idempotency;
 
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -9,15 +9,15 @@ import org.springframework.stereotype.Component;
 @Component
 class IdempotencyPurge {
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
 
-    IdempotencyPurge(JdbcTemplate jdbc) {
+    IdempotencyPurge(JdbcClient jdbc) {
         this.jdbc = jdbc;
     }
 
     @Scheduled(cron = "0 23 * * * *")
     @SchedulerLock(name = "idempotency-purge")
     void purge() {
-        jdbc.update("DELETE FROM idempotency_key WHERE created_at < now() - interval '24 hours'");
+        jdbc.sql("DELETE FROM idempotency_key WHERE created_at < now() - interval '24 hours'").update();
     }
 }

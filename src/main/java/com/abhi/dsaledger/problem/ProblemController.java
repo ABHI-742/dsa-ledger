@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.problem;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.List;
 import java.util.Set;
 
@@ -68,7 +70,8 @@ public class ProblemController {
         return problems.topicCounts();
     }
 
-    public static Specification<Problem> filter(Problem.Difficulty difficulty, String topic, String q) {
+    public static Specification<Problem> filter(Problem.@Nullable Difficulty difficulty, @Nullable String topic,
+                                                @Nullable String q) {
         return (root, query, cb) -> {
             Predicate p = cb.conjunction();
             if (difficulty != null) {

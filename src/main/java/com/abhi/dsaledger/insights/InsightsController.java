@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.insights;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -8,7 +10,7 @@ import com.abhi.dsaledger.auth.CurrentUser;
 import com.abhi.dsaledger.insights.InsightsCalculator.Report;
 import com.abhi.dsaledger.rag.LectureRepository;
 import com.abhi.dsaledger.web.WebUrls;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -21,12 +23,12 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 public class InsightsController {
 
-    public record LectureSuggestion(long id, String title, String videoUrl, List<String> topics) {
+    public record LectureSuggestion(long id, String title, @Nullable String videoUrl, List<String> topics) {
     }
 
     /** narrative is null unless asked for and an LLM is configured. */
-    public record InsightsView(Report report, List<LectureSuggestion> lectures, String narrative,
-                               String narrativeProvider) {
+    public record InsightsView(Report report, List<LectureSuggestion> lectures, @Nullable String narrative,
+                               @Nullable String narrativeProvider) {
     }
 
     private static final Logger log = LoggerFactory.getLogger(InsightsController.class);

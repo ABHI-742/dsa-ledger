@@ -5,8 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import org.springframework.http.MediaType;
+import tools.jackson.databind.JsonNode;
 import org.springframework.web.client.RestClient;
 
 /**
@@ -19,7 +18,7 @@ import org.springframework.web.client.RestClient;
  */
 public class AnthropicClient implements LlmClient {
 
-    private final RestClient http;
+    private final AnthropicApi api;
     private final String model;
     private final int maxTokens;
     private final boolean promptCache;
@@ -29,7 +28,7 @@ public class AnthropicClient implements LlmClient {
     }
 
     public AnthropicClient(RestClient http, String model, int maxTokens, boolean promptCache) {
-        this.http = http;
+        this.api = com.abhi.dsaledger.config.HttpServices.client(http, AnthropicApi.class);
         this.model = model;
         this.maxTokens = maxTokens;
         this.promptCache = promptCache;
@@ -47,11 +46,7 @@ public class AnthropicClient implements LlmClient {
 
     @Override
     public Chat.Reply chat(Chat.Request request) {
-        JsonNode body = http.post().uri("/v1/messages")
-            .contentType(MediaType.APPLICATION_JSON)
-            .body(requestBody(request))
-            .retrieve()
-            .body(JsonNode.class);
+        JsonNode body = api.messages(requestBody(request));
         if (body == null) {
             throw new IllegalStateException("messages response was empty");
         }
@@ -101,9 +96,9 @@ public class AnthropicClient implements LlmClient {
         StringBuilder text = new StringBuilder();
         List<Chat.ToolCall> calls = new ArrayList<>();
         for (JsonNode block : body.path("content")) {
-            switch (block.path("type").asText()) {
-                case "text" -> text.append(text.isEmpty() ? "" : "\n").append(block.path("text").asText());
-                case "tool_use" -> calls.add(new Chat.ToolCall(block.path("id").asText(), block.path("name").asText(),
+            switch (block.path("type").asString()) {
+                case "text" -> text.append(text.isEmpty() ? "" : "\n").append(block.path("text").asString());
+                case "tool_use" -> calls.add(new Chat.ToolCall(block.path("id").asString(), block.path("name").asString(),
                     block.path("input")));
                 default -> {
                     // thinking and other blocks are not part of the answer
@@ -114,7 +109,7 @@ public class AnthropicClient implements LlmClient {
             throw new IllegalStateException("messages response had no text block");
         }
         JsonNode usage = body.path("usage");
-        String raw = body.path("stop_reason").asText("");
+        String raw = body.path("stop_reason").asString("");
         String stop = switch (raw) {
             case "end_turn", "stop_sequence" -> "end";
             case "" -> "unknown";

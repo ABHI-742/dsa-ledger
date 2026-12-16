@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.notify;
 
+import org.jspecify.annotations.Nullable;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -14,7 +16,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
@@ -32,11 +34,11 @@ public class SecurityAlerts {
 
     private final Notifications notifications;
     private final AppUserRepository users;
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final IsolatedWrites isolated;
     private final MeterRegistry meters;
 
-    public SecurityAlerts(Notifications notifications, AppUserRepository users, JdbcTemplate jdbc,
+    public SecurityAlerts(Notifications notifications, AppUserRepository users, JdbcClient jdbc,
                           IsolatedWrites isolated, MeterRegistry meters) {
         this.notifications = notifications;
         this.users = users;
@@ -57,12 +59,11 @@ public class SecurityAlerts {
         String userAgent = request == null ? null : request.getHeader("User-Agent");
         String ip = request == null ? null : request.getRemoteAddr();
         safely("new sign-in", () -> {
-            Boolean[] seen = jdbc.queryForObject("""
+            Boolean[] seen = jdbc.sql("""
                 SELECT EXISTS (SELECT 1 FROM security_event WHERE user_id = ? AND type = 'LOGIN_SUCCEEDED'),
                        EXISTS (SELECT 1 FROM security_event WHERE user_id = ? AND type = 'LOGIN_SUCCEEDED'
                                                              AND user_agent IS NOT DISTINCT FROM ?)
-                """, (rs, i) -> new Boolean[] {rs.getBoolean(1), rs.getBoolean(2)}, userId, userId,
-                truncate(userAgent, 200));
+                """).param(userId).param(userId).param(truncate(userAgent, 200)).query((rs, i) -> new Boolean[] {rs.getBoolean(1), rs.getBoolean(2)}).single();
             if (!seen[0] || seen[1]) {
                 return;
             }
@@ -89,7 +90,7 @@ public class SecurityAlerts {
     }
 
     /** Sent to the previous address, and only if it was verified: an unverified one may not be the owner's. */
-    public void emailChanged(long userId, String previousVerifiedAddress, String newAddress) {
+    public void emailChanged(long userId, @Nullable String previousVerifiedAddress, String newAddress) {
         if (previousVerifiedAddress == null || previousVerifiedAddress.equalsIgnoreCase(newAddress)) {
             return;
         }
@@ -107,11 +108,12 @@ public class SecurityAlerts {
         }
     }
 
-    private static HttpServletRequest currentRequest() {
-        return RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes a ? a.getRequest() : null;
+    private static @Nullable HttpServletRequest currentRequest() {
+        return RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes a
+            ? a.getRequest() : null;
     }
 
-    private static String hash(String s) {
+    private static String hash(@Nullable String s) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256")
                 .digest((s == null ? "" : s).getBytes(StandardCharsets.UTF_8));
@@ -121,7 +123,7 @@ public class SecurityAlerts {
         }
     }
 
-    private static String truncate(String s, int max) {
+    private static @Nullable String truncate(@Nullable String s, int max) {
         return s == null || s.length() <= max ? s : s.substring(0, max);
     }
 }

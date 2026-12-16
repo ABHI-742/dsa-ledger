@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.notify;
 
+import org.jspecify.annotations.Nullable;
+
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
@@ -20,8 +22,8 @@ import com.abhi.dsaledger.insights.ProgressReports;
 import com.abhi.dsaledger.insights.UserTimeZones;
 import com.abhi.dsaledger.leaderboard.LeaderboardService;
 import com.abhi.dsaledger.user.AppUser;
-import com.fasterxml.jackson.databind.JsonNode;
-import org.springframework.jdbc.core.JdbcTemplate;
+import tools.jackson.databind.JsonNode;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 /**
@@ -51,7 +53,7 @@ public class NotificationTemplates {
     private final ProgressReports reports;
     private final LeaderboardService leaderboard;
     private final UserTimeZones zones;
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final java.time.Clock clock;
     private com.abhi.dsaledger.review.ReviewService reviews;
 
@@ -62,7 +64,7 @@ public class NotificationTemplates {
 
     public NotificationTemplates(AccountTokens tokens, DsaLedgerProperties props, NotificationPreferences preferences,
                                  ProgressReports reports, LeaderboardService leaderboard, UserTimeZones zones,
-                                 JdbcTemplate jdbc, java.time.Clock clock) {
+                                 JdbcClient jdbc, java.time.Clock clock) {
         this.clock = clock;
         this.tokens = tokens;
         this.account = props.account();
@@ -117,8 +119,8 @@ public class NotificationTemplates {
                 If this was not you, reset your password now at %s/ (Account, "Forgot password").
                 """.formatted(base()));
             case EMAIL_CHANGED -> {
-                String previous = jdbc.query("SELECT previous_email FROM app_user WHERE id = ?",
-                    (rs, i) -> rs.getString(1), user.getId()).stream().findFirst().orElse(null);
+                String previous = jdbc.sql("SELECT previous_email FROM app_user WHERE id = ?").param(user.getId())
+                    .query((rs, i) -> rs.getString(1)).list().stream().findFirst().orElse(null);
                 if (previous == null) {
                     yield new Skip("the change was already undone");
                 }
@@ -134,7 +136,7 @@ public class NotificationTemplates {
                     That puts this address back, logs out every session and sends a password reset link to this
                     address, so whoever made the change can no longer sign in. The link works once and expires in
                     %s. Until then, notices about your password also come to this address.
-                    """.formatted(params.path("newAddress").asText("a new address"), base(), token,
+                    """.formatted(params.path("newAddress").asString("a new address"), base(), token,
                     human(AccountRecoveryWindow.REVERT)));
             }
             case ACCOUNT_LOCKED -> message(type, user, "Sign-in to your DSA Ledger account was locked", hello + """
@@ -144,7 +146,7 @@ public class NotificationTemplates {
                 If this was you, wait and try again, or reset your password. If it was not, someone is guessing your
                 password: make sure it is one you use nowhere else.
                 """.formatted(lockFor(params.path("lockSeconds").asLong(60)),
-                params.path("ip").asText("an unknown address")));
+                params.path("ip").asString("an unknown address")));
             case SESSION_REUSED -> message(type, user, "A stolen DSA Ledger session was ended", hello + """
                 A sign-in session of your account was used from two places at once, which happens when its token was
                 copied. The session was ended on every device that used it.
@@ -161,53 +163,53 @@ public class NotificationTemplates {
 
                 If this was you, there is nothing to do. If not, change your password now and end the session under
                 Account, Sessions.
-                """.formatted(when(user, params.path("at").asText(null)), params.path("browser").asText("unknown"),
-                params.path("ip").asText("unknown")));
+                """.formatted(when(user, params.path("at").asString(null)), params.path("browser").asString("unknown"),
+                params.path("ip").asString("unknown")));
             case SYNC_FAILED -> message(type, user, "Your LeetCode sync failed", hello + """
                 DSA Ledger could not read the recent solves of LeetCode user "%s":
 
                   %s
 
                 Check the username under Progress, or try again later. Automatic syncs keep running.
-                """.formatted(params.path("leetcodeUsername").asText("?"), params.path("error").asText("unknown error")));
+                """.formatted(params.path("leetcodeUsername").asString("?"), params.path("error").asString("unknown error")));
             case SYNC_COMPLETED -> {
                 int n = params.path("newlySolved").asInt();
                 yield message(type, user, "LeetCode sync: %d new solve%s recorded".formatted(n, n == 1 ? "" : "s"),
                     hello + """
                         Your LeetCode sync recorded %d new solve%s for "%s". Your score and leaderboard rank are up to
                         date: %s/
-                        """.formatted(n, n == 1 ? "" : "s", params.path("leetcodeUsername").asText("?"), base()));
+                        """.formatted(n, n == 1 ? "" : "s", params.path("leetcodeUsername").asString("?"), base()));
             }
-            case LECTURE_READY -> message(type, user, "Lecture ready: " + params.path("title").asText(), hello + """
+            case LECTURE_READY -> message(type, user, "Lecture ready: " + params.path("title").asString(), hello + """
                 The lecture "%s" (id %d) is indexed in %d passages and can answer questions now.
-                """.formatted(params.path("title").asText(), params.path("lectureId").asLong(),
+                """.formatted(params.path("title").asString(), params.path("lectureId").asLong(),
                 params.path("chunks").asInt()));
-            case LECTURE_FAILED -> message(type, user, "Lecture could not be indexed: " + params.path("title").asText(),
+            case LECTURE_FAILED -> message(type, user, "Lecture could not be indexed: " + params.path("title").asString(),
                 hello + """
                     Indexing the lecture "%s" (id %d) failed after every retry:
 
                       %s
 
                     %s The failed job can be retried under Admin, Jobs.
-                    """.formatted(params.path("title").asText(), params.path("lectureId").asLong(),
-                    params.path("error").asText("unknown error"), params.path("reindex").asBoolean()
+                    """.formatted(params.path("title").asString(), params.path("lectureId").asLong(),
+                    params.path("error").asString("unknown error"), params.path("reindex").asBoolean()
                         ? "The lecture keeps answering from its previous index."
                         : "The lecture cannot answer questions until it is indexed."));
             case STREAK_REMINDER -> streakReminder(type, user, hello);
             case WEEKLY_DIGEST -> digest(type, user, hello);
             case AI_BUDGET_REACHED -> new Skip("in-app only");
             case REVIEW_DUE -> reviewDue(type, user, hello);
-            case ASSIGNMENT_CREATED -> message(type, user, "New assignment in " + params.path("cohort").asText(),
+            case ASSIGNMENT_CREATED -> message(type, user, "New assignment in " + params.path("cohort").asString(),
                 hello + """
                     The cohort "%s" has a new assignment, "%s": %d problem(s), due %s.
                     See it at %s/
-                    """.formatted(params.path("cohort").asText(), params.path("title").asText(),
-                    params.path("problems").asInt(), when(user, params.path("dueAt").asText(null)), base()));
-            case ASSIGNMENT_DUE_SOON -> message(type, user, "Due soon: " + params.path("title").asText(), hello + """
+                    """.formatted(params.path("cohort").asString(), params.path("title").asString(),
+                    params.path("problems").asInt(), when(user, params.path("dueAt").asString(null)), base()));
+            case ASSIGNMENT_DUE_SOON -> message(type, user, "Due soon: " + params.path("title").asString(), hello + """
                 The assignment "%s" in "%s" is due %s, and %d of its problems are still unsolved.
                 See it at %s/
-                """.formatted(params.path("title").asText(), params.path("cohort").asText(),
-                when(user, params.path("dueAt").asText(null)), params.path("remaining").asInt(), base()));
+                """.formatted(params.path("title").asString(), params.path("cohort").asString(),
+                when(user, params.path("dueAt").asString(null)), params.path("remaining").asInt(), base()));
         };
     }
 
@@ -283,11 +285,12 @@ public class NotificationTemplates {
     }
 
     /** Adds the footer, and for kinds that can be turned off, an unsubscribe link and one-click headers. */
-    private String issue(long notificationId, AppUser user, AccountTokens.Purpose purpose, String email,
+    private String issue(long notificationId, AppUser user, AccountTokens.Purpose purpose, @Nullable String email,
                          java.time.Duration ttl) {
+        String to = java.util.Objects.requireNonNull(email, "the user has no email address");
         return notificationId > 0
-            ? tokens.issueFor(notificationId, user.getId(), purpose, email, ttl)
-            : tokens.issue(user.getId(), purpose, email, ttl);
+            ? tokens.issueFor(notificationId, user.getId(), purpose, to, ttl)
+            : tokens.issue(user.getId(), purpose, to, ttl);
     }
 
     private Message message(NotificationType type, AppUser user, String subject, String body) {
@@ -309,10 +312,8 @@ public class NotificationTemplates {
     }
 
     private int solvedBetween(long userId, Instant from, Instant until) {
-        Integer n = jdbc.queryForObject(
-            "SELECT count(*) FROM solved_problem WHERE user_id = ? AND solved_at >= ? AND solved_at < ?",
-            Integer.class, userId, Timestamp.from(from), Timestamp.from(until));
-        return n == null ? 0 : n;
+        return jdbc.sql("SELECT count(*) FROM solved_problem WHERE user_id = ? AND solved_at >= ? AND solved_at < ?")
+            .param(userId).param(Timestamp.from(from)).param(Timestamp.from(until)).query(Integer.class).single();
     }
 
     private String when(AppUser user, String at) {

@@ -10,7 +10,7 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import java.util.List;
 import java.util.Map;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.observation.DefaultMeterObservationHandler;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
@@ -156,7 +156,7 @@ class RemoteAiClientsTest {
 
         Chat.Reply r = new OpenAiChatClient(b.build(), "m", 100).chat(toolConversation(false));
         assertThat(r.text()).isEmpty();
-        assertThat(r.toolCalls().get(0).input().get("query").asText()).isEqualTo("heaps");
+        assertThat(r.toolCalls().get(0).input().get("query").asString()).isEqualTo("heaps");
         assertThat(r.stopReason()).isEqualTo("tool_use");
         assertThat(r.usage()).isEqualTo(new Chat.Usage(80, 9, 64));
         server.verify();

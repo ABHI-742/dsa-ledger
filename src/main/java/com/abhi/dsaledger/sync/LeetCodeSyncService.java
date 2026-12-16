@@ -1,6 +1,10 @@
 package com.abhi.dsaledger.sync;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Instant;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.Comparator;
@@ -36,7 +40,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 public class LeetCodeSyncService {
 
-    public record SyncResult(String status, int fetched, int matched, int newlySolved, String error) {
+    public record SyncResult(String status, int fetched, int matched, int newlySolved, @Nullable String error) {
     }
 
     private static final Logger log = LoggerFactory.getLogger(LeetCodeSyncService.class);
@@ -53,19 +57,19 @@ public class LeetCodeSyncService {
     private final int limit;
     private final int maxAttempts;
     private final boolean requireOwnership;
-    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
 
     private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
     private static final char[] CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789".toCharArray();
 
     /** Whether the linked account is confirmed as the user's, and the code to show them until it is. */
-    public record Ownership(boolean verified, String code) {
+    public record Ownership(boolean verified, @Nullable String code) {
     }
 
     public LeetCodeSyncService(LeetCodeGateway leetCode, AppUserRepository users, ProblemRepository problems,
                                SolvedProblemRepository solved, ScoreService scores, JobQueue jobs,
                                TransactionTemplate tx, MeterRegistry meters, DsaLedgerProperties props,
-                               Notifications notifications, org.springframework.jdbc.core.JdbcTemplate jdbc) {
+                               Notifications notifications, JdbcClient jdbc) {
         this.jdbc = jdbc;
         this.requireOwnership = props.leetcode().requireOwnership();
         this.leetCode = leetCode;
@@ -89,24 +93,25 @@ public class LeetCodeSyncService {
      * Records a newly linked (or changed, or with null removed) LeetCode username. A new name starts unconfirmed
      * with a fresh code for the user to put in that account's "About me"; relinking the same name keeps its state.
      */
-    public Ownership link(long userId, String username) {
+    public Ownership link(long userId, @Nullable String username) {
         if (username == null) {
-            jdbc.update("UPDATE app_user SET leetcode_username = NULL, leetcode_link_code = NULL, "
-                + "leetcode_verified_at = NULL WHERE id = ?", userId);
+            jdbc.sql("UPDATE app_user SET leetcode_username = NULL, leetcode_link_code = NULL, "
+                + "leetcode_verified_at = NULL WHERE id = ?").param(userId).update();
             return new Ownership(false, null);
         }
         String code = "dsa-ledger-" + randomCode();
-        jdbc.update("""
+        jdbc.sql("""
             UPDATE app_user SET leetcode_link_code = ?, leetcode_verified_at = CASE WHEN ? THEN NULL ELSE now() END,
                                 leetcode_username = ?
             WHERE id = ? AND leetcode_username IS DISTINCT FROM ?
-            """, code, requireOwnership, username, userId, username);
+            """).param(code).param(requireOwnership).param(username).param(userId).param(username).update();
         return ownership(userId);
     }
 
     public Ownership ownership(long userId) {
-        return jdbc.query("SELECT leetcode_verified_at IS NOT NULL, leetcode_link_code FROM app_user WHERE id = ?",
-                (rs, i) -> new Ownership(rs.getBoolean(1), rs.getBoolean(1) ? null : rs.getString(2)), userId)
+        return jdbc.sql("SELECT leetcode_verified_at IS NOT NULL, leetcode_link_code FROM app_user WHERE id = ?")
+            .param(userId)
+            .query((rs, i) -> new Ownership(rs.getBoolean(1), rs.getBoolean(1) ? null : rs.getString(2))).list()
             .stream().findFirst().orElse(new Ownership(false, null));
     }
 
@@ -114,9 +119,8 @@ public class LeetCodeSyncService {
     public Ownership confirmOwnership(long userId) {
         record Link(String username, String code, boolean verified) {
         }
-        Link link = jdbc.query("SELECT leetcode_username, leetcode_link_code, leetcode_verified_at IS NOT NULL "
-                + "FROM app_user WHERE id = ?", (rs, i) -> new Link(rs.getString(1), rs.getString(2), rs.getBoolean(3)),
-            userId).stream().findFirst().orElseThrow(() -> ApiException.notFound("user"));
+        Link link = jdbc.sql("SELECT leetcode_username, leetcode_link_code, leetcode_verified_at IS NOT NULL "
+                + "FROM app_user WHERE id = ?").param(userId).query((rs, i) -> new Link(rs.getString(1), rs.getString(2), rs.getBoolean(3))).list().stream().findFirst().orElseThrow(() -> ApiException.notFound("user"));
         if (link.username() == null) {
             throw ApiException.badRequest("link a LeetCode username first (PUT /api/me/leetcode)");
         }
@@ -134,8 +138,8 @@ public class LeetCodeSyncService {
             throw ApiException.conflict("put " + link.code() + " in the \"About me\" of LeetCode user "
                 + link.username() + ", then try again (you can remove it afterwards)");
         }
-        jdbc.update("UPDATE app_user SET leetcode_verified_at = now() WHERE id = ? AND leetcode_link_code = ?",
-            userId, link.code());
+        jdbc.sql("UPDATE app_user SET leetcode_verified_at = now() WHERE id = ? AND leetcode_link_code = ?")
+            .param(userId).param(link.code()).update();
         return new Ownership(true, null);
     }
 
@@ -209,12 +213,12 @@ public class LeetCodeSyncService {
         return result;
     }
 
-    public void markRetrying(long userId, String error) {
+    public void markRetrying(long userId, @Nullable String error) {
         tx.executeWithoutResult(s -> users.findById(userId).ifPresent(u -> u.markSyncRetrying(error)));
     }
 
     /** Records the final failure, and tells the user (at most once a day, whatever the schedule). */
-    public void markFailed(long userId, String error) {
+    public void markFailed(long userId, @Nullable String error) {
         tx.executeWithoutResult(s -> users.findById(userId).ifPresent(u -> {
             u.markSyncFailed(error);
             notifications.queue(userId, NotificationType.SYNC_FAILED,
@@ -232,7 +236,8 @@ public class LeetCodeSyncService {
         List<Problem> matches = problems.findBySlugIn(earliest.keySet());
         int inserted = 0;
         for (Problem p : matches) {
-            inserted += solved.insertIfAbsent(userId, p.getId(), earliest.get(p.getSlug()).acceptedAt(),
+            inserted += solved.insertIfAbsent(userId, p.getId(),
+                java.util.Objects.requireNonNull(earliest.get(p.getSlug())).acceptedAt(),
                 SolvedProblem.Source.LEETCODE.name());
         }
         if (inserted > 0) {

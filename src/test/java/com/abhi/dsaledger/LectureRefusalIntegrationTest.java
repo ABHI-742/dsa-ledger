@@ -12,7 +12,7 @@ import java.util.Set;
 
 import com.abhi.dsaledger.ai.Reranker;
 import com.abhi.dsaledger.rag.Groundedness;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -98,19 +98,19 @@ class LectureRefusalIntegrationTest extends IntegrationTestBase {
     @Test
     void aQuestionTheLecturesAnswerIsAnsweredWithHighConfidence() throws Exception {
         JsonNode a = ask("why does binary search halving run in logarithmic time");
-        assertThat(a.get("mode").asText()).isEqualTo("extractive");
-        assertThat(a.get("confidence").get("basis").asText()).isEqualTo("reranker");
-        assertThat(a.get("confidence").get("level").asText()).isEqualTo("high");
-        assertThat(a.get("citations").get("outcome").asText()).isEqualTo("ok");
+        assertThat(a.get("mode").asString()).isEqualTo("extractive");
+        assertThat(a.get("confidence").get("basis").asString()).isEqualTo("reranker");
+        assertThat(a.get("confidence").get("level").asString()).isEqualTo("high");
+        assertThat(a.get("citations").get("outcome").asString()).isEqualTo("ok");
         assertThat(a.get("sources").get(0).get("rerankScore").isNumber()).isTrue();
     }
 
     @Test
     void aQuestionNoPassageAnswersIsRefusedWithWhatWasFound() throws Exception {
         JsonNode a = ask("how does a segment tree answer range sum queries");
-        assertThat(a.get("mode").asText()).isEqualTo("not_covered");
-        assertThat(a.get("answer").asText()).startsWith("The lectures do not seem to cover this");
-        assertThat(a.get("confidence").get("level").asText()).isEqualTo("low");
+        assertThat(a.get("mode").asString()).isEqualTo("not_covered");
+        assertThat(a.get("answer").asString()).startsWith("The lectures do not seem to cover this");
+        assertThat(a.get("confidence").get("level").asString()).isEqualTo("low");
         assertThat(a.get("confidence").get("score").asDouble()).isLessThan(0.2);
         assertThat(a.get("sources")).isNotEmpty();
         assertThat(a.get("citations").isNull()).isTrue();

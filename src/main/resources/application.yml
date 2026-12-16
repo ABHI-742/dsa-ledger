@@ -49,6 +49,14 @@ spring:
   threads:
     virtual:
       enabled: true
+  mvc:
+    # API versions (Spring Framework 7): a client may send API-Version: 1; no header means 1. A version this server
+    # does not support is answered 400. A new version adds it here and to the changed mappings (version = "2").
+    apiversion:
+      use:
+        header: API-Version
+      default: "1"
+      supported: "1"
   lifecycle:
     timeout-per-shutdown-phase: 30s
 
@@ -72,7 +80,7 @@ management:
     health:
       probes:
         enabled: true
-  # Spans export over OTLP only when MANAGEMENT_OTLP_TRACING_ENDPOINT is set (Compose points it at Jaeger).
+  # Spans export over OTLP only when MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT is set (Compose points it at Jaeger).
   tracing:
     sampling:
       probability: ${TRACING_SAMPLE_PROBABILITY:0.1}
@@ -213,6 +221,8 @@ dsaledger:
     model: ${LLM_MODEL:}
     max-tokens: 600
     timeout: PT30S
+    # Model calls in flight at once on this instance; further questions wait their turn.
+    max-concurrent: ${LLM_MAX_CONCURRENT:16}
     # Send tools to the provider (the lecture assistant). Some OpenAI-compatible servers do not implement them.
     tools: ${LLM_TOOLS:true}
     # Anthropic: mark the system prompt and tools cacheable (cheaper repeated prompts above the provider minimum).

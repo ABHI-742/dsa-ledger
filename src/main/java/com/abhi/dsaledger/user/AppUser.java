@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.user;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -68,7 +70,7 @@ public class AppUser {
                 .toArray(String[]::new);
         }
 
-        public static Optional<Role> parse(String name) {
+        public static Optional<Role> parse(@Nullable String name) {
             return Arrays.stream(values()).filter(r -> r.name().equals(name)).findFirst();
         }
     }
@@ -90,23 +92,23 @@ public class AppUser {
     private Role role = Role.USER;
 
     @Column(name = "leetcode_username")
-    private String leetcodeUsername;
+    private @Nullable String leetcodeUsername;
 
     @Enumerated(EnumType.STRING)
     @Column(name = "sync_status", nullable = false)
     private SyncStatus syncStatus = SyncStatus.NEVER;
 
     @Column(name = "sync_error")
-    private String syncError;
+    private @Nullable String syncError;
 
     @Column(name = "last_synced_at")
-    private Instant lastSyncedAt;
+    private @Nullable Instant lastSyncedAt;
 
     @Column(name = "email")
-    private String email;
+    private @Nullable String email;
 
     @Column(name = "email_verified_at")
-    private Instant emailVerifiedAt;
+    private @Nullable Instant emailVerifiedAt;
 
     @Column(name = "password_change_required", nullable = false)
     private boolean passwordChangeRequired;
@@ -131,14 +133,14 @@ public class AppUser {
     public String getUsername() { return username; }
     public String getPasswordHash() { return passwordHash; }
     public Role getRole() { return role; }
-    public String getLeetcodeUsername() { return leetcodeUsername; }
+    public @Nullable String getLeetcodeUsername() { return leetcodeUsername; }
     public SyncStatus getSyncStatus() { return syncStatus; }
-    public String getSyncError() { return syncError; }
-    public Instant getLastSyncedAt() { return lastSyncedAt; }
+    public @Nullable String getSyncError() { return syncError; }
+    public @Nullable Instant getLastSyncedAt() { return lastSyncedAt; }
     public Instant getCreatedAt() { return createdAt; }
     public int getTokenVersion() { return tokenVersion; }
-    public String getEmail() { return email; }
-    public Instant getEmailVerifiedAt() { return emailVerifiedAt; }
+    public @Nullable String getEmail() { return email; }
+    public @Nullable Instant getEmailVerifiedAt() { return emailVerifiedAt; }
     public boolean isEmailVerified() { return email != null && emailVerifiedAt != null; }
     public boolean isPasswordChangeRequired() { return passwordChangeRequired; }
 
@@ -165,7 +167,7 @@ public class AppUser {
     }
 
     /** A try failed for a temporary reason and another is scheduled: back to QUEUED, with the reason shown. */
-    public void markSyncRetrying(String error) {
+    public void markSyncRetrying(@Nullable String error) {
         this.syncStatus = SyncStatus.QUEUED;
         this.syncError = error == null ? null : error.substring(0, Math.min(error.length(), 300));
     }
@@ -180,7 +182,7 @@ public class AppUser {
         this.lastSyncedAt = at;
     }
 
-    public void markSyncFailed(String error) {
+    public void markSyncFailed(@Nullable String error) {
         this.syncStatus = SyncStatus.FAILED;
         this.syncError = error == null ? null : error.substring(0, Math.min(error.length(), 300));
     }

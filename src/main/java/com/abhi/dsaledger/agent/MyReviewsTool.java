@@ -5,7 +5,7 @@ import java.util.Map;
 import java.util.Set;
 
 import com.abhi.dsaledger.review.ReviewService;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.springframework.stereotype.Component;
 
 /** The asking user's review queue and retention. Notes are deliberately left out: they never go to the model. */

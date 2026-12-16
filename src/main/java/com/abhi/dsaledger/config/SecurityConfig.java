@@ -19,10 +19,10 @@ import java.util.List;
 
 import com.abhi.dsaledger.ratelimit.BadTokenLimit;
 import com.abhi.dsaledger.ratelimit.RateLimitFilter;
-import org.springframework.security.config.annotation.ObjectPostProcessor;
+import org.springframework.security.config.ObjectPostProcessor;
 import com.abhi.dsaledger.web.ProblemSecurityHandlers;
 import com.abhi.dsaledger.ratelimit.RateLimiter;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -30,9 +30,11 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
-import org.springframework.security.oauth2.jwt.JwtValidators;
 import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+import org.springframework.security.oauth2.jwt.JwtIssuerValidator;
+import org.springframework.security.oauth2.jwt.JwtTimestampValidator;
+import org.springframework.security.oauth2.jwt.JwtTypeValidator;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
@@ -128,7 +130,9 @@ public class SecurityConfig {
         NimbusJwtDecoder decoder = new NimbusJwtDecoder(jwtProcessor(keys));
         String audience = props.jwt().audience();
         decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
-            JwtValidators.createDefaultWithIssuer(props.jwt().issuer()), // exp, nbf (60 s skew) and iss
+            // exp and nbf (60 s skew), iss, and typ at+jwt. Spring's default set insists on typ JWT instead.
+            new JwtTimestampValidator(), new JwtIssuerValidator(props.jwt().issuer()),
+            new JwtTypeValidator(TokenService.TOKEN_TYPE),
             new JwtClaimValidator<List<String>>(JwtClaimNames.AUD, aud -> aud != null && aud.contains(audience)),
             new AccessTokenClaimsValidator(props.jwt().ttl()),
             new TokenVersionValidator(versions)));

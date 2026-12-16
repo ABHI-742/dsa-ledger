@@ -2,10 +2,6 @@ package com.abhi.dsaledger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -13,6 +9,8 @@ import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.client.RestTestClient;
 
 /**
  * Over a real Tomcat, since the proxy handling lives in its RemoteIpValve, which MockMvc skips. The test
@@ -37,16 +35,16 @@ class TrustedProxyIntegrationTest extends IntegrationTestBase {
     @Test
     void aForgedForwardedForDoesNotDodgeTheIpLimit() throws Exception {
         redis.delete(redis.keys("dsaledger:rl:auth:ip:*")); // other test classes share this Redis
-        HttpClient http = HttpClient.newHttpClient();
+        RestTestClient http = RestTestClient.bindToServer().baseUrl("http://localhost:" + port).build();
         List<Integer> codes = new ArrayList<>();
         for (int i = 1; i <= 5; i++) {
             String body = "{\"username\":\"nobody-" + UUID.randomUUID().toString().substring(0, 8)
                 + "\",\"password\":\"wrong-password-1\"}";
-            HttpRequest req = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/auth/login"))
-                .header("Content-Type", "application/json")
+            codes.add(http.post().uri("/api/auth/login")
+                .contentType(MediaType.APPLICATION_JSON)
                 .header("X-Forwarded-For", "198.51.100." + i) // a different "client" every time
-                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
-            codes.add(http.send(req, HttpResponse.BodyHandlers.discarding()).statusCode());
+                .body(body)
+                .exchange().returnResult().getStatus().value());
         }
         assertThat(codes).containsExactly(401, 401, 401, 429, 429);
     }

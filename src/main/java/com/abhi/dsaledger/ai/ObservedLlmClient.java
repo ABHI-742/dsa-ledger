@@ -9,6 +9,7 @@ import io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
+import org.springframework.resilience.annotation.ConcurrencyLimit;
 
 /**
  * Wraps the configured LLM with what every call needs, so callers only deal with the answer:
@@ -19,6 +20,8 @@ import io.micrometer.observation.ObservationRegistry;
  *   <li>Token counters {@code dsaledger.llm.tokens} (type: input, output, cache_read) per provider.</li>
  *   <li>A circuit breaker {@code llm}: after repeated failures calls fail at once for a minute instead of each
  *       waiting for the timeout. Callers catch the failure and answer without the model.</li>
+ *   <li>A concurrency cap ({@code dsaledger.llm.max-concurrent}, default 16): further calls wait their turn, so a
+ *       burst of questions on virtual threads cannot open hundreds of provider connections at once.</li>
  * </ul>
  */
 public class ObservedLlmClient implements LlmClient {
@@ -68,6 +71,7 @@ public class ObservedLlmClient implements LlmClient {
     }
 
     @Override
+    @ConcurrencyLimit(limitString = "${dsaledger.llm.max-concurrent:16}")
     public Chat.Reply chat(Chat.Request request) {
         Observation obs = Observation.createNotStarted("dsaledger.llm.chat", observations)
             .contextualName("llm chat")

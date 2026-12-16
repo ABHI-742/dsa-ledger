@@ -14,7 +14,7 @@ import java.util.UUID;
 
 import com.abhi.dsaledger.jobs.Job;
 import com.abhi.dsaledger.notify.NotificationScheduler;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 
@@ -120,7 +120,7 @@ class ReliabilityGapsIntegrationTest extends IntegrationTestBase {
         JsonNode s = body(mvc.perform(jsonBody(post("/api/auth/register"),
             Map.of("username", name, "password", PW, "email", email))).andExpect(status().isCreated()));
         jdbcForJobs.update("UPDATE app_user SET email_verified_at = now() WHERE lower(username) = lower(?)", name);
-        return s.get("token").asText();
+        return s.get("token").asString();
     }
 
     private static long userId(String token) {

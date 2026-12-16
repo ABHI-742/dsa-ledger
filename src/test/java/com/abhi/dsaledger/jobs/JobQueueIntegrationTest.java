@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import com.abhi.dsaledger.IntegrationTestBase;
 import com.abhi.dsaledger.config.DsaLedgerProperties;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -143,7 +143,7 @@ class JobQueueIntegrationTest extends IntegrationTestBase {
         assertThat(jobQueue.complete(id, "fresh", Map.of("by", "fresh"))).isTrue();
         Job done = jobQueue.find(id).orElseThrow();
         assertThat(done.attempts()).isEqualTo(2);
-        assertThat(done.result().get("by").asText()).isEqualTo("fresh");
+        assertThat(done.result().get("by").asString()).isEqualTo("fresh");
     }
 
     @Test

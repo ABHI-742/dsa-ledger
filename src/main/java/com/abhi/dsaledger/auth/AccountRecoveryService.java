@@ -26,7 +26,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -63,13 +63,13 @@ public class AccountRecoveryService {
     private final TransactionTemplate tx;
     private final RateLimiter.Limit perAddress;
     private final RateLimiter.Limit emailChanges;
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
 
     public AccountRecoveryService(AppUserRepository users, AccountTokens tokens, AccountEmails emails,
                                   PasswordPolicy policy, PasswordEncoder encoder, PasswordAuthenticator authenticator,
                                   CredentialService credentials, LoginThrottle throttle, RateLimiter limiter,
                                   SecurityAudit audit, SecurityAlerts alerts, TransactionTemplate tx,
-                                  DsaLedgerProperties props, JdbcTemplate jdbc) {
+                                  DsaLedgerProperties props, JdbcClient jdbc) {
         this.jdbc = jdbc;
         this.alerts = alerts;
         this.users = users;
@@ -106,14 +106,14 @@ public class AccountRecoveryService {
             .orElseThrow(this::rejectedReset);
         AppUser user = users.findById(found.userId()).orElseThrow(this::rejectedReset);
         // The link is only good for the address it was sent to, while that address is still verified on the account.
-        if (!user.isEmailVerified() || !user.getEmail().equalsIgnoreCase(found.email())) {
+        if (!user.isEmailVerified() || !found.email().equalsIgnoreCase(user.getEmail())) {
             throw rejectedReset();
         }
         List<String> problems = policy.check(newPassword, user.getUsername());
         if (!problems.isEmpty()) {
             throw new FieldErrorsException("newPassword", problems);
         }
-        String hash = encoder.encode(newPassword);
+        String hash = java.util.Objects.requireNonNull(encoder.encode(newPassword));
         CredentialService.Ended ended = tx.execute(status -> {
             if (!tokens.consume(found)) {
                 throw rejectedReset();
@@ -170,14 +170,14 @@ public class AccountRecoveryService {
             users.saveAndFlush(user);
             // The verified address it replaces can undo the change for a while. A second change inside that window
             // keeps the first address: that is the owner's, if the changes were someone else's.
-            jdbc.update("""
+            jdbc.sql("""
                 UPDATE app_user SET
                     previous_email = CASE WHEN previous_email_until > now() THEN previous_email ELSE ? END,
                     previous_email_until = CASE WHEN previous_email_until > now() THEN previous_email_until
                                                 WHEN ?::text IS NULL THEN NULL
                                                 ELSE now() + make_interval(secs => ?) END
                 WHERE id = ?
-                """, previousVerified, previousVerified, AccountRecoveryWindow.REVERT.toSeconds(), user.getId());
+                """).param(previousVerified).param(previousVerified).param(AccountRecoveryWindow.REVERT.toSeconds()).param(user.getId()).update();
             // Links sent to the old address must stop working.
             tokens.cancel(user.getId(), AccountTokens.Purpose.PASSWORD_RESET);
             tokens.cancel(user.getId(), AccountTokens.Purpose.VERIFY_EMAIL);
@@ -196,7 +196,7 @@ public class AccountRecoveryService {
     public void revertEmail(String token) {
         AccountTokens.Token found = tokens.find(token, AccountTokens.Purpose.REVERT_EMAIL)
             .orElseThrow(() -> ApiException.badRequest(INVALID_LINK));
-        String unusable = encoder.encode(java.util.UUID.randomUUID().toString()); // nobody knows it
+        String unusable = java.util.Objects.requireNonNull(encoder.encode(java.util.UUID.randomUUID().toString()));
         try {
             tx.executeWithoutResult(status -> {
                 if (!tokens.consume(found)) {
@@ -206,8 +206,8 @@ public class AccountRecoveryService {
                 user.changeEmail(found.email());
                 user.markEmailVerified(Instant.now());
                 users.saveAndFlush(user);
-                jdbc.update("UPDATE app_user SET previous_email = NULL, previous_email_until = NULL WHERE id = ?",
-                    user.getId());
+                jdbc.sql("UPDATE app_user SET previous_email = NULL, previous_email_until = NULL WHERE id = ?")
+                    .param(user.getId()).update();
                 for (AccountTokens.Purpose p : AccountTokens.Purpose.values()) {
                     tokens.cancel(user.getId(), p);
                 }

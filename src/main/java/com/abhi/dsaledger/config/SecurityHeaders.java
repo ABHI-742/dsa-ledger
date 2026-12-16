@@ -9,7 +9,7 @@ import org.springframework.security.web.header.writers.CrossOriginResourcePolicy
 import org.springframework.security.web.header.writers.DelegatingRequestMatcherHeaderWriter;
 import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter.ReferrerPolicy;
 import org.springframework.security.web.header.writers.StaticHeadersWriter;
-import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
+import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 import org.springframework.security.web.util.matcher.NegatedRequestMatcher;
 import org.springframework.security.web.util.matcher.OrRequestMatcher;
 import org.springframework.security.web.util.matcher.RequestMatcher;
@@ -68,8 +68,9 @@ final class SecurityHeaders {
     static final long HSTS_MAX_AGE_SECONDS = 365L * 24 * 3600;
 
     private static final RequestMatcher SWAGGER = new OrRequestMatcher(
-        new AntPathRequestMatcher("/swagger-ui/**"), new AntPathRequestMatcher("/swagger-ui.html"),
-        new AntPathRequestMatcher("/v3/api-docs/**"));
+        PathPatternRequestMatcher.withDefaults().matcher("/swagger-ui/**"),
+        PathPatternRequestMatcher.withDefaults().matcher("/swagger-ui.html"),
+        PathPatternRequestMatcher.withDefaults().matcher("/v3/api-docs/**"));
 
     private SecurityHeaders() {
     }

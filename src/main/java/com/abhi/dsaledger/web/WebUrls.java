@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.web;
 
+import org.jspecify.annotations.Nullable;
+
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Locale;
@@ -11,7 +13,8 @@ public final class WebUrls {
     }
 
     /** True for an absolute http(s) URL with a host and no user info, whitespace or control characters. */
-    public static boolean isSafe(String value) {
+    @org.springframework.lang.Contract("null -> false")
+    public static boolean isSafe(@Nullable String value) {
         if (value == null || value.isEmpty()) {
             return false;
         }
@@ -33,7 +36,7 @@ public final class WebUrls {
     }
 
     /** The value if {@link #isSafe}, else null: for links read back from storage. */
-    public static String orNull(String value) {
+    public static @Nullable String orNull(@Nullable String value) {
         return isSafe(value) ? value : null;
     }
 }

@@ -16,7 +16,7 @@ import com.abhi.dsaledger.jobs.Job;
 import com.abhi.dsaledger.rag.LectureService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -58,7 +58,7 @@ class LectureRagIntegrationTest extends IntegrationTestBase {
         JsonNode r1 = body(mvc.perform(jsonBody(auth(post("/api/admin/lectures"), admin), bs))
             .andExpect(status().isAccepted()));
         binarySearchId = r1.get("lectureId").asLong();
-        assertThat(r1.get("status").asText()).isEqualTo("PROCESSING");
+        assertThat(r1.get("status").asString()).isEqualTo("PROCESSING");
         mvc.perform(get("/api/lectures"))
             .andExpect(jsonPath("$[?(@.id==" + binarySearchId + ")].status").value("PROCESSING"))
             .andExpect(jsonPath("$[?(@.id==" + binarySearchId + ")].chunks").value(0));
@@ -68,7 +68,7 @@ class LectureRagIntegrationTest extends IntegrationTestBase {
         assertThat(job.attempts()).isEqualTo(1);
         assertThat(job.result().get("cues").asInt()).isEqualTo(11);
         assertThat(job.result().get("chunks").asInt()).isGreaterThan(1);
-        assertThat(job.result().get("embedding").asText()).isEqualTo("hashing");
+        assertThat(job.result().get("embedding").asString()).isEqualTo("hashing");
         mvc.perform(get("/api/lectures"))
             .andExpect(jsonPath("$[?(@.id==" + binarySearchId + ")].status").value("READY"))
             .andExpect(jsonPath("$[?(@.id==" + binarySearchId + ")].embeddingModel").value("hashing"));
@@ -86,13 +86,13 @@ class LectureRagIntegrationTest extends IntegrationTestBase {
         JsonNode answer = body(mvc.perform(jsonBody(auth(post("/api/lectures/ask"), user),
                 Map.of("question", "Why does binary search run in logarithmic time?")))
             .andExpect(status().isOk()));
-        assertThat(answer.get("mode").asText()).isEqualTo("extractive");
-        assertThat(answer.get("provider").asText()).isEqualTo("none");
+        assertThat(answer.get("mode").asString()).isEqualTo("extractive");
+        assertThat(answer.get("provider").asString()).isEqualTo("none");
         JsonNode top = answer.get("sources").get(0);
         assertThat(top.get("lectureId").asLong()).isEqualTo(binarySearchId);
-        assertThat(top.get("excerpt").asText()).contains("logarithmic time");
-        assertThat(top.get("link").asText()).startsWith("https://www.youtube.com/watch?v=sample-bs&t=");
-        assertThat(answer.get("answer").asText()).contains("logarithmic time").contains("[S1]");
+        assertThat(top.get("excerpt").asString()).contains("logarithmic time");
+        assertThat(top.get("link").asString()).startsWith("https://www.youtube.com/watch?v=sample-bs&t=");
+        assertThat(answer.get("answer").asString()).contains("logarithmic time").contains("[S1]");
     }
 
     @Test
@@ -157,7 +157,7 @@ class LectureRagIntegrationTest extends IntegrationTestBase {
             + "VALUES ('Legacy', 'READY', 'some-older-model') RETURNING id", Long.class);
 
         JsonNode re = body(mvc.perform(auth(post("/api/admin/lectures/reindex"), admin)).andExpect(status().isAccepted()));
-        assertThat(re.get("embeddingModel").asText()).isEqualTo("hashing");
+        assertThat(re.get("embeddingModel").asString()).isEqualTo("hashing");
         assertThat(re.get("queued").toString()).contains(String.valueOf(stale))
             .doesNotContain(String.valueOf(binarySearchId)).doesNotContain(String.valueOf(graphsId));
         assertThat(re.get("skippedNoTranscript").toString()).contains(String.valueOf(legacy));

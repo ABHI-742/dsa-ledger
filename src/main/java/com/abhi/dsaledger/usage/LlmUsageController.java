@@ -12,7 +12,7 @@ import com.abhi.dsaledger.web.ApiException;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -43,11 +43,11 @@ public class LlmUsageController {
     public record BudgetChange(@Min(0) @Max(100_000_000) Integer dailyTokens) {
     }
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final LlmUsage usage;
     private final SecurityAudit audit;
 
-    public LlmUsageController(JdbcTemplate jdbc, LlmUsage usage, SecurityAudit audit) {
+    public LlmUsageController(JdbcClient jdbc, LlmUsage usage, SecurityAudit audit) {
         this.jdbc = jdbc;
         this.usage = usage;
         this.audit = audit;
@@ -66,21 +66,22 @@ public class LlmUsageController {
     @PreAuthorize("hasAuthority('usage:read')")
     public List<UserTotal> all(@RequestParam(defaultValue = "30") @Min(1) @Max(365) int days,
                                @RequestParam(defaultValue = "50") @Min(1) @Max(500) int limit) {
-        return jdbc.query("""
+        return jdbc.sql("""
             SELECT u.user_id, a.username, sum(u.calls), sum(u.input), sum(u.output), sum(u.cost_micros)
             FROM llm_usage u JOIN app_user a ON a.id = u.user_id
             WHERE u.day > ?
             GROUP BY u.user_id, a.username
             ORDER BY sum(u.cost_micros) DESC, sum(u.input + u.output) DESC LIMIT ?
-            """, (rs, i) -> new UserTotal(rs.getLong(1), rs.getString(2), rs.getInt(3), rs.getLong(4), rs.getLong(5),
-                rs.getLong(6)), LocalDate.now(ZoneOffset.UTC).minusDays(days), limit);
+            """).param(LocalDate.now(ZoneOffset.UTC).minusDays(days)).param(limit).query((rs, i) -> new UserTotal(rs.getLong(1), rs.getString(2), rs.getInt(3), rs.getLong(4), rs.getLong(5),
+                rs.getLong(6))).list();
     }
 
     @PutMapping("/api/admin/users/{id}/llm-budget")
     @PreAuthorize("hasAuthority('users:manage')")
     public Map<String, Object> setBudget(@AuthenticationPrincipal Jwt jwt, @PathVariable long id,
                                          @Valid @RequestBody BudgetChange req) {
-        int n = jdbc.update("UPDATE app_user SET llm_daily_token_budget = ? WHERE id = ?", req.dailyTokens(), id);
+        int n = jdbc.sql("UPDATE app_user SET llm_daily_token_budget = ? WHERE id = ?").param(req.dailyTokens())
+            .param(id).update();
         if (n == 0) {
             throw ApiException.notFound("user");
         }
@@ -91,11 +92,10 @@ public class LlmUsageController {
     }
 
     private List<Day> days(long userId, int days) {
-        return jdbc.query("""
+        return jdbc.sql("""
             SELECT day, model, purpose, calls, input, output, cache_read, cost_micros FROM llm_usage
             WHERE user_id = ? AND day > ? ORDER BY day DESC, model, purpose
-            """, (rs, i) -> new Day(rs.getDate(1).toLocalDate(), rs.getString(2), rs.getString(3), rs.getInt(4),
-                rs.getLong(5), rs.getLong(6), rs.getLong(7), rs.getLong(8)),
-            userId, LocalDate.now(ZoneOffset.UTC).minusDays(days));
+            """).param(userId).param(LocalDate.now(ZoneOffset.UTC).minusDays(days)).query((rs, i) -> new Day(rs.getDate(1).toLocalDate(), rs.getString(2), rs.getString(3), rs.getInt(4),
+                rs.getLong(5), rs.getLong(6), rs.getLong(7), rs.getLong(8))).list();
     }
 }

@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.progress;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -41,9 +43,10 @@ public class ProgressController {
      * {@code leetcodeVerificationCode} is the code to put in that account's "About me" before
      * {@code POST /api/me/leetcode/verify}.
      */
-    public record Profile(String username, String role, String leetcodeUsername, String syncStatus,
-                          String syncError, Instant lastSyncedAt, int solved, String email, boolean emailVerified,
-                          boolean passwordChangeRequired, boolean leetcodeVerified, String leetcodeVerificationCode) {
+    public record Profile(String username, String role, @Nullable String leetcodeUsername, String syncStatus,
+                          @Nullable String syncError, @Nullable Instant lastSyncedAt, int solved,
+                          @Nullable String email, boolean emailVerified, boolean passwordChangeRequired,
+                          boolean leetcodeVerified, @Nullable String leetcodeVerificationCode) {
     }
 
     public record SolvedView(String slug, String title, Problem.Difficulty difficulty, Instant solvedAt,

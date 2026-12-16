@@ -23,8 +23,8 @@ import com.abhi.dsaledger.notify.NotificationPreferences;
 import com.abhi.dsaledger.notify.NotificationTemplates;
 import com.abhi.dsaledger.notify.NotificationType;
 import com.abhi.dsaledger.user.AppUserRepository;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.JsonNodeFactory;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -72,7 +72,7 @@ class SecurityGapsIntegrationTest extends IntegrationTestBase {
         long id = idOf(token);
         JsonNode catalog = body(mvc.perform(get("/api/problems").param("size", "40")).andExpect(status().isOk()));
         List<String> slugs = new ArrayList<>();
-        catalog.get("items").forEach(p -> slugs.add(p.get("slug").asText()));
+        catalog.get("items").forEach(p -> slugs.add(p.get("slug").asString()));
         assertThat(slugs).hasSizeGreaterThanOrEqualTo(20);
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
@@ -142,12 +142,12 @@ class SecurityGapsIntegrationTest extends IntegrationTestBase {
     void unsubscribeLinksExpireAndDieWithAPasswordChange() throws Exception {
         String token = newUser("unsub-life");
         long id = idOf(token);
-        NotificationPreferences inThePast = new NotificationPreferences(jdbcForJobs,
+        NotificationPreferences inThePast = new NotificationPreferences(org.springframework.jdbc.core.simple.JdbcClient.create(jdbcForJobs),
             Clock.offset(Clock.systemUTC(), Duration.ofDays(-61)));
         String expired = inThePast.unsubscribeToken(id, NotificationType.WEEKLY_DIGEST).orElseThrow();
         mvc.perform(post("/api/notifications/unsubscribe").param("token", expired)).andExpect(status().isBadRequest());
 
-        NotificationPreferences now = new NotificationPreferences(jdbcForJobs, Clock.systemUTC());
+        NotificationPreferences now = new NotificationPreferences(org.springframework.jdbc.core.simple.JdbcClient.create(jdbcForJobs), Clock.systemUTC());
         String fresh = now.unsubscribeToken(id, NotificationType.WEEKLY_DIGEST).orElseThrow();
         assertThat(now.unsubscribeToken(id, NotificationType.NEW_SIGN_IN)).isEmpty(); // required: no link at all
         // The token travels in the body, as the web page sends it.
@@ -193,7 +193,7 @@ class SecurityGapsIntegrationTest extends IntegrationTestBase {
             .andExpect(status().isNoContent());
         JsonNode changed = body(mvc.perform(auth(jsonBody(post("/api/me/password"),
             Map.of("currentPassword", PW, "newPassword", NEW_PW)), session)).andExpect(status().isOk()));
-        String intruderSession = changed.get("token").asText();
+        String intruderSession = changed.get("token").asString();
         sendQueuedEmails();
         // The owner hears about the password change at the address they still read.
         assertThat(mailTo(owner)).anyMatch(m -> m.subject().equals("Your DSA Ledger password was changed"));
@@ -214,7 +214,7 @@ class SecurityGapsIntegrationTest extends IntegrationTestBase {
             .andExpect(status().isNoContent());
         JsonNode back = body(mvc.perform(jsonBody(post("/api/auth/login"),
             Map.of("username", user, "password", "maple-lantern-orbit-58"))).andExpect(status().isOk()));
-        mvc.perform(auth(get("/api/me"), back.get("token").asText())).andExpect(status().isOk())
+        mvc.perform(auth(get("/api/me"), back.get("token").asString())).andExpect(status().isOk())
             .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.email").value(owner))
             .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.emailVerified")
                 .value(true));
@@ -228,7 +228,7 @@ class SecurityGapsIntegrationTest extends IntegrationTestBase {
         sendQueuedEmails();
         mvc.perform(jsonBody(post("/api/auth/email/verify"), Map.of("token", lastLink(email, "verify-email"))))
             .andExpect(status().isNoContent());
-        return session.get("token").asText();
+        return session.get("token").asString();
     }
 
     private static final Pattern LINK = Pattern.compile("#(verify-email|reset-password|revert-email)=([A-Za-z0-9_-]+)");

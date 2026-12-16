@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import com.abhi.dsaledger.auth.RefreshCookie;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -64,7 +64,7 @@ class SessionCookieIntegrationTest extends IntegrationTestBase {
         MockHttpServletResponse login = cookieLogin(user);
         JsonNode body = json.readTree(login.getContentAsString());
         assertThat(body.has("refreshToken")).as("not readable by page script").isFalse();
-        assertThat(body.get("token").asText()).isNotBlank();
+        assertThat(body.get("token").asString()).isNotBlank();
         assertThat(setCookie(login)).contains("HttpOnly").contains("Secure").contains("SameSite=Strict")
             .contains("Path=/api/auth").containsPattern("Max-Age=\\d{6,}");
 
@@ -74,7 +74,7 @@ class SessionCookieIntegrationTest extends IntegrationTestBase {
         assertThat(refreshed.getStatus()).isEqualTo(200);
         JsonNode next = json.readTree(refreshed.getContentAsString());
         assertThat(next.has("refreshToken")).isFalse();
-        mvc.perform(auth(get("/api/me"), next.get("token").asText())).andExpect(status().isOk());
+        mvc.perform(auth(get("/api/me"), next.get("token").asString())).andExpect(status().isOk());
         Cookie second = cookieOf(refreshed);
         assertThat(second.getValue()).isNotEqualTo(first.getValue());
 
@@ -106,7 +106,7 @@ class SessionCookieIntegrationTest extends IntegrationTestBase {
     @Test
     void logoutWithTheCookieEndsTheSessionAndRemovesTheCookie() throws Exception {
         MockHttpServletResponse login = cookieLogin(register());
-        String access = json.readTree(login.getContentAsString()).get("token").asText();
+        String access = json.readTree(login.getContentAsString()).get("token").asString();
         Cookie c = cookieOf(login);
         MockHttpServletResponse out = mvc.perform(browser(post("/api/auth/logout")).cookie(c))
             .andExpect(status().isNoContent()).andReturn().getResponse();
@@ -121,7 +121,7 @@ class SessionCookieIntegrationTest extends IntegrationTestBase {
     void aPasswordChangeHandsTheBrowserItsNewSessionAsACookie() throws Exception {
         String user = register();
         MockHttpServletResponse login = cookieLogin(user);
-        String access = json.readTree(login.getContentAsString()).get("token").asText();
+        String access = json.readTree(login.getContentAsString()).get("token").asString();
         MockHttpServletResponse changed = mvc.perform(jsonBody(browser(auth(post("/api/me/password"), access)),
                 Map.of("currentPassword", PW, "newPassword", "amber-forest-lamp-77")))
             .andExpect(status().isOk()).andReturn().getResponse();
@@ -135,12 +135,12 @@ class SessionCookieIntegrationTest extends IntegrationTestBase {
         String user = register();
         JsonNode login = body(mvc.perform(jsonBody(post("/api/auth/login"), Map.of("username", user, "password", PW)))
             .andExpect(status().isOk()));
-        assertThat(login.get("refreshToken").asText()).isNotBlank();
+        assertThat(login.get("refreshToken").asString()).isNotBlank();
         MockHttpServletResponse r = mvc.perform(jsonBody(post("/api/auth/refresh"),
-            Map.of("refreshToken", login.get("refreshToken").asText()))).andExpect(status().isOk())
+            Map.of("refreshToken", login.get("refreshToken").asString()))).andExpect(status().isOk())
             .andReturn().getResponse();
         assertThat(setCookie(r)).as("no cookie unless asked for").isNull();
-        assertThat(json.readTree(r.getContentAsString()).get("refreshToken").asText()).isNotBlank();
+        assertThat(json.readTree(r.getContentAsString()).get("refreshToken").asString()).isNotBlank();
     }
 
     @Test
@@ -155,28 +155,28 @@ class SessionCookieIntegrationTest extends IntegrationTestBase {
             Instant.class, sid);
         assertThat(Duration.between(Instant.now(), limit)).isBetween(Duration.ofDays(30).minusMinutes(1),
             Duration.ofDays(30));
-        assertThat(Instant.parse(login.get("refreshTokenExpiresAt").asText())).isBefore(limit);
-        JsonNode list = body(mvc.perform(auth(get("/api/me/sessions"), login.get("token").asText())));
-        assertThat(list.get(0).get("expiresAt").asText()).isNotBlank();
+        assertThat(Instant.parse(login.get("refreshTokenExpiresAt").asString())).isBefore(limit);
+        JsonNode list = body(mvc.perform(auth(get("/api/me/sessions"), login.get("token").asString())));
+        assertThat(list.get(0).get("expiresAt").asString()).isNotBlank();
 
         // An hour before the limit, a refresh still works but its token cannot outlive the session.
         Instant soon = Instant.now().plus(Duration.ofHours(1)).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         jdbc.update("UPDATE refresh_token SET session_expires_at = ? WHERE family_id = ?::uuid",
             java.sql.Timestamp.from(soon), sid);
         JsonNode next = body(mvc.perform(jsonBody(post("/api/auth/refresh"),
-            Map.of("refreshToken", login.get("refreshToken").asText()))).andExpect(status().isOk()));
-        assertThat(Instant.parse(next.get("refreshTokenExpiresAt").asText())).isBeforeOrEqualTo(soon);
+            Map.of("refreshToken", login.get("refreshToken").asString()))).andExpect(status().isOk()));
+        assertThat(Instant.parse(next.get("refreshTokenExpiresAt").asString())).isBeforeOrEqualTo(soon);
 
         // Past the limit the session is over, even though the token's own expiry is still ahead.
         jdbc.update("UPDATE refresh_token SET session_expires_at = now() - interval '1 second', "
             + "expires_at = now() + interval '1 day' WHERE family_id = ?::uuid", sid);
-        mvc.perform(jsonBody(post("/api/auth/refresh"), Map.of("refreshToken", next.get("refreshToken").asText())))
+        mvc.perform(jsonBody(post("/api/auth/refresh"), Map.of("refreshToken", next.get("refreshToken").asString())))
             .andExpect(status().isUnauthorized());
-        mvc.perform(auth(get("/api/me"), next.get("token").asText())).andExpect(status().isUnauthorized());
+        mvc.perform(auth(get("/api/me"), next.get("token").asString())).andExpect(status().isUnauthorized());
     }
 
     private String sessionOf(JsonNode tokens) throws Exception {
-        String payload = tokens.get("token").asText().split("\\.")[1];
-        return json.readTree(java.util.Base64.getUrlDecoder().decode(payload)).get("sid").asText();
+        String payload = tokens.get("token").asString().split("\\.")[1];
+        return json.readTree(java.util.Base64.getUrlDecoder().decode(payload)).get("sid").asString();
     }
 }

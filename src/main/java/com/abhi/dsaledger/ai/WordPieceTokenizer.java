@@ -10,8 +10,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 /**
  * BERT-style uncased WordPiece tokenizer driven by a Hugging Face tokenizer.json vocabulary.
@@ -49,13 +49,11 @@ public final class WordPieceTokenizer {
 
     public static WordPieceTokenizer fromTokenizerJson(Path file, int maxLength) throws IOException {
         JsonNode model = new ObjectMapper().readTree(Files.readString(file)).path("model");
-        if (!"WordPiece".equals(model.path("type").asText())) {
+        if (!"WordPiece".equals(model.path("type").asString())) {
             throw new IllegalArgumentException("expected a WordPiece tokenizer.json, got " + model.path("type"));
         }
         Map<String, Integer> vocab = new HashMap<>();
-        Iterator<Map.Entry<String, JsonNode>> it = model.path("vocab").fields();
-        while (it.hasNext()) {
-            Map.Entry<String, JsonNode> e = it.next();
+        for (Map.Entry<String, JsonNode> e : model.path("vocab").properties()) {
             vocab.put(e.getKey(), e.getValue().asInt());
         }
         return new WordPieceTokenizer(vocab, maxLength);

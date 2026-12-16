@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.rag;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -54,7 +56,7 @@ public final class TranscriptParser {
         return cues;
     }
 
-    private static void flush(List<Cue> cues, Integer start, StringBuilder body) {
+    private static void flush(List<Cue> cues, @Nullable Integer start, StringBuilder body) {
         if (start != null && !body.isEmpty()) {
             cues.add(new Cue(start, body.toString()));
         }

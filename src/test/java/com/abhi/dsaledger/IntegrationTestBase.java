@@ -9,17 +9,14 @@ import java.util.UUID;
 import com.abhi.dsaledger.jobs.Job;
 import com.abhi.dsaledger.jobs.JobQueue;
 import com.abhi.dsaledger.jobs.JobWorker;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
-import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfigureMetrics;
+import org.springframework.boot.micrometer.tracing.test.autoconfigure.AutoConfigureTracing;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
-import org.springframework.context.annotation.Primary;
-import com.abhi.dsaledger.mail.Mailer;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -27,7 +24,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
 /**
@@ -56,13 +53,14 @@ import org.testcontainers.utility.DockerImageName;
     "dsaledger.leetcode.require-ownership=false",
     // No cron tasks (purges) firing inside the cached test contexts; tests call them directly.
     "dsaledger.scheduling.enabled=false"})
-@Import(IntegrationTestBase.CapturedMail.class)
+@Import(TestBeans.class)
 @AutoConfigureMockMvc
-@AutoConfigureObservability // tests turn metrics export off by default; /actuator/prometheus is part of the contract
+@AutoConfigureMetrics
+@AutoConfigureTracing // tests turn metrics export off by default; /actuator/prometheus is part of the contract
 public abstract class IntegrationTestBase {
 
     // Spring caches up to 32 test contexts, each with its own pool: the default 100 connections run out.
-    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>(
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(
         DockerImageName.parse("pgvector/pgvector:pg16").asCompatibleSubstituteFor("postgres"))
         .withCommand("postgres", "-c", "fsync=off", "-c", "max_connections=400");
 
@@ -107,26 +105,6 @@ public abstract class IntegrationTestBase {
     public record Mail(String to, String subject, String body, java.util.Map<String, String> headers) {
     }
 
-    /** Replaces real sending: every message is kept here for tests to read (filter by recipient). */
-    @TestConfiguration
-    static class CapturedMail {
-        @Bean
-        @Primary
-        java.time.Clock testClock() {
-            return CLOCK;
-        }
-
-        @Bean
-        @Primary
-        Mailer capturingMailer() {
-            return email -> {
-                if (FAIL_MAIL) {
-                    throw new org.springframework.mail.MailSendException("mail server unavailable (test)");
-                }
-                SENT.add(new Mail(email.to(), email.subject(), email.body(), email.headers()));
-            };
-        }
-    }
 
     protected static final java.util.List<Mail> SENT = new java.util.concurrent.CopyOnWriteArrayList<>();
 
@@ -194,14 +172,14 @@ public abstract class IntegrationTestBase {
         JsonNode body = body(mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
             .content(json.writeValueAsString(Map.of("username", name, "password", "quiet-river-stone-42"))))
             .andExpect(status().isCreated()));
-        return body.get("token").asText();
+        return body.get("token").asString();
     }
 
     protected String adminToken() throws Exception {
         JsonNode body = body(mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
             .content(json.writeValueAsString(Map.of("username", ADMIN, "password", ADMIN_PASSWORD))))
             .andExpect(status().isOk()));
-        return body.get("token").asText();
+        return body.get("token").asString();
     }
 
     protected static MockHttpServletRequestBuilder auth(MockHttpServletRequestBuilder req, String token) {

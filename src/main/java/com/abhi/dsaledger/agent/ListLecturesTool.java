@@ -6,7 +6,7 @@ import java.util.Set;
 
 import com.abhi.dsaledger.rag.Lecture;
 import com.abhi.dsaledger.rag.LectureRepository;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;

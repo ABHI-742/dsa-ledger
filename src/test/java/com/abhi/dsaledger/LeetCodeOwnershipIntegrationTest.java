@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import com.abhi.dsaledger.sync.LeetCodeClient;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -28,7 +28,7 @@ class LeetCodeOwnershipIntegrationTest extends IntegrationTestBase {
         String token = newUser("own");
         JsonNode linked = body(mvc.perform(auth(jsonBody(put("/api/me/leetcode"), Map.of("username", "top_player")),
             token)).andExpect(status().isOk()).andExpect(jsonPath("$.leetcodeVerified").value(false)));
-        String code = linked.get("leetcodeVerificationCode").asText();
+        String code = linked.get("leetcodeVerificationCode").asString();
         org.assertj.core.api.Assertions.assertThat(code).startsWith("dsa-ledger-");
 
         mvc.perform(auth(post("/api/me/sync"), token)).andExpect(status().isConflict());

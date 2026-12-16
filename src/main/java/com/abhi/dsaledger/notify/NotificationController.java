@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.notify;
 
+import org.jspecify.annotations.Nullable;
+
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -21,7 +23,7 @@ import jakarta.validation.constraints.Size;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -38,15 +40,16 @@ public class NotificationController {
                        boolean required, boolean enabled) {
     }
 
-    public record Settings(String email, boolean emailVerified, String timeZone, List<Kind> kinds) {
+    public record Settings(@Nullable String email, boolean emailVerified, String timeZone, List<Kind> kinds) {
     }
 
     /** Both optional: a time zone (IANA name such as Asia/Kolkata), and kinds to turn on or off. */
     public record SettingsUpdate(@Size(max = 64) String timeZone, @Size(max = 20) Map<String, Boolean> enabled) {
     }
 
-    public record Delivery(long id, Long userId, String type, String status, String recipient, String subject,
-                           String reason, Instant createdAt, Instant sentAt) {
+    public record Delivery(long id, @Nullable Long userId, String type, String status, @Nullable String recipient,
+                           @Nullable String subject, @Nullable String reason, Instant createdAt,
+                           @Nullable Instant sentAt) {
     }
 
     public record Unsubscribed(NotificationType type, String description) {
@@ -55,11 +58,11 @@ public class NotificationController {
     private final NotificationPreferences preferences;
     private final UserTimeZones zones;
     private final AppUserRepository users;
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final SecurityAudit audit;
 
     public NotificationController(NotificationPreferences preferences, UserTimeZones zones, AppUserRepository users,
-                                  JdbcTemplate jdbc, SecurityAudit audit) {
+                                  JdbcClient jdbc, SecurityAudit audit) {
         this.audit = audit;
         this.preferences = preferences;
         this.zones = zones;
@@ -164,19 +167,18 @@ public class NotificationController {
     }
 
     /** Newest first; {@code before} is the id of the last row of the previous page (keyset paging). */
-    private List<Delivery> find(Long userId, String status, Long before, int limit) {
-        return jdbc.query("""
+    private List<Delivery> find(@Nullable Long userId, @Nullable String status, @Nullable Long before, int limit) {
+        return jdbc.sql("""
             SELECT id, user_id, type, status, recipient, subject, reason, created_at, sent_at FROM notification
             WHERE channel = 'EMAIL' AND (?::bigint IS NULL OR user_id = ?) AND (?::varchar IS NULL OR status = ?)
               AND (?::bigint IS NULL OR id < ?)
             ORDER BY id DESC LIMIT ?
-            """, (rs, i) -> new Delivery(rs.getLong(1), (Long) rs.getObject(2), rs.getString(3), rs.getString(4),
+            """).param(userId).param(userId).param(status).param(status).param(before).param(before).param(limit).query((rs, i) -> new Delivery(rs.getLong(1), (Long) rs.getObject(2), rs.getString(3), rs.getString(4),
                 rs.getString(5), rs.getString(6), rs.getString(7), rs.getTimestamp(8).toInstant(),
-                instant(rs.getTimestamp(9))),
-            userId, userId, status, status, before, before, limit);
+                instant(rs.getTimestamp(9)))).list();
     }
 
-    private static Instant instant(Timestamp t) {
+    private static @Nullable Instant instant(@Nullable Timestamp t) {
         return t == null ? null : t.toInstant();
     }
 }

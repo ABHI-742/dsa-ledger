@@ -1,9 +1,11 @@
 package com.abhi.dsaledger.auth;
 
+import org.jspecify.annotations.Nullable;
+
 import jakarta.servlet.http.HttpServletRequest;
 
 /** Where a session was started or last refreshed from, as shown in the session list. */
-public record ClientInfo(String ip, String userAgent) {
+public record ClientInfo(@Nullable String ip, @Nullable String userAgent) {
 
     public static final ClientInfo UNKNOWN = new ClientInfo(null, null);
 

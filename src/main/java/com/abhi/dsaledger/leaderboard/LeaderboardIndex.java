@@ -11,7 +11,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.DefaultTypedTuple;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations.TypedTuple;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 /**
@@ -31,10 +31,10 @@ public class LeaderboardIndex {
     private static final Logger log = LoggerFactory.getLogger(LeaderboardIndex.class);
 
     private final StringRedisTemplate redis;
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final MeterRegistry meters;
 
-    public LeaderboardIndex(StringRedisTemplate redis, JdbcTemplate jdbc, MeterRegistry meters) {
+    public LeaderboardIndex(StringRedisTemplate redis, JdbcClient jdbc, MeterRegistry meters) {
         this.redis = redis;
         this.jdbc = jdbc;
         this.meters = meters;
@@ -51,8 +51,8 @@ public class LeaderboardIndex {
 
     public void refreshUser(long userId) {
         try {
-            List<double[]> row = jdbc.query("SELECT score, extract(epoch FROM last_solved_at) FROM user_score WHERE user_id = ?",
-                (rs, i) -> new double[] {rs.getInt(1), rs.getDouble(2)}, userId);
+            List<double[]> row = jdbc.sql("SELECT score, extract(epoch FROM last_solved_at) FROM user_score WHERE user_id = ?")
+                .param(userId).query((rs, i) -> new double[] {rs.getInt(1), rs.getDouble(2)}).list();
             if (row.isEmpty()) {
                 redis.opsForZSet().remove(KEY, String.valueOf(userId));
             } else {
@@ -71,7 +71,7 @@ public class LeaderboardIndex {
             String tmp = KEY + ":rebuild:" + System.nanoTime();
             Set<TypedTuple<String>> batch = new HashSet<>();
             int[] total = {0};
-            jdbc.query("SELECT user_id, score, extract(epoch FROM last_solved_at) FROM user_score", rs -> {
+            jdbc.sql("SELECT user_id, score, extract(epoch FROM last_solved_at) FROM user_score").query(rs -> {
                 batch.add(new DefaultTypedTuple<>(String.valueOf(rs.getLong(1)),
                     sortScore(rs.getInt(2), Instant.ofEpochSecond((long) rs.getDouble(3)))));
                 total[0]++;

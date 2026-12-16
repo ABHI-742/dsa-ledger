@@ -4,7 +4,7 @@ import java.util.Arrays;
 import java.util.stream.Collectors;
 
 import com.abhi.dsaledger.problem.Problem;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -55,10 +55,10 @@ public class ScoreService {
     private static final int GLOBAL_LOCKS = 4200;
     private static final int ALL_USERS = 0;
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final LeaderboardIndex index;
 
-    public ScoreService(JdbcTemplate jdbc, LeaderboardIndex index) {
+    public ScoreService(JdbcClient jdbc, LeaderboardIndex index) {
         this.jdbc = jdbc;
         this.index = index;
     }
@@ -66,21 +66,22 @@ public class ScoreService {
     /** Must run inside the transaction that changed the user's solves. */
     @Transactional(propagation = Propagation.MANDATORY)
     public void recompute(long userId) {
-        jdbc.query("SELECT pg_advisory_xact_lock_shared(?, ?)", rs -> { }, GLOBAL_LOCKS, ALL_USERS);
-        jdbc.query("SELECT pg_advisory_xact_lock(?, ?)", rs -> { }, USER_LOCKS, (int) (userId % Integer.MAX_VALUE));
-        jdbc.update(UPSERT.formatted(AGGREGATE.formatted(POINTS, "WHERE s.user_id = ?")), userId);
+        jdbc.sql("SELECT pg_advisory_xact_lock_shared(?, ?)").param(GLOBAL_LOCKS).param(ALL_USERS).query(rs -> { });
+        jdbc.sql("SELECT pg_advisory_xact_lock(?, ?)").param(USER_LOCKS).param((int) (userId % Integer.MAX_VALUE))
+            .query(rs -> { });
+        jdbc.sql(UPSERT.formatted(AGGREGATE.formatted(POINTS, "WHERE s.user_id = ?"))).param(userId).update();
         // Zero rows above means either no solves left or nothing changed; only the first removes the score.
-        jdbc.update("DELETE FROM user_score WHERE user_id = ? AND NOT EXISTS (SELECT 1 FROM solved_problem WHERE user_id = ?)",
-            userId, userId);
+        jdbc.sql("DELETE FROM user_score WHERE user_id = ? AND NOT EXISTS (SELECT 1 FROM solved_problem WHERE user_id = ?)")
+            .param(userId).param(userId).update();
         afterCommit(() -> index.refreshUser(userId));
     }
 
     /** For catalog changes (difficulty edits, deleted problems) that move many users' scores at once. */
     @Transactional(propagation = Propagation.MANDATORY)
     public void recomputeAll() {
-        jdbc.query("SELECT pg_advisory_xact_lock(?, ?)", rs -> { }, GLOBAL_LOCKS, ALL_USERS);
-        jdbc.update(UPSERT.formatted(AGGREGATE.formatted(POINTS, "")));
-        jdbc.update("DELETE FROM user_score u WHERE NOT EXISTS (SELECT 1 FROM solved_problem s WHERE s.user_id = u.user_id)");
+        jdbc.sql("SELECT pg_advisory_xact_lock(?, ?)").param(GLOBAL_LOCKS).param(ALL_USERS).query(rs -> { });
+        jdbc.sql(UPSERT.formatted(AGGREGATE.formatted(POINTS, ""))).update();
+        jdbc.sql("DELETE FROM user_score u WHERE NOT EXISTS (SELECT 1 FROM solved_problem s WHERE s.user_id = u.user_id)").update();
         afterCommit(index::rebuild);
     }
 

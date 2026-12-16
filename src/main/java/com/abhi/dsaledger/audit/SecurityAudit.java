@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.audit;
 
+import org.jspecify.annotations.Nullable;
+
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
@@ -8,15 +10,15 @@ import java.util.Map;
 
 import com.abhi.dsaledger.config.DsaLedgerProperties;
 import com.abhi.dsaledger.config.IsolatedWrites;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.http.HttpServletRequest;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -48,14 +50,14 @@ public class SecurityAudit {
 
     private static final Logger log = LoggerFactory.getLogger(SecurityAudit.class);
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final ObjectMapper json;
     private final MeterRegistry meters;
     private final IsolatedWrites isolated;
     private final TransactionTemplate newTx;
     private final Duration retention;
 
-    public SecurityAudit(JdbcTemplate jdbc, ObjectMapper json, MeterRegistry meters,
+    public SecurityAudit(JdbcClient jdbc, ObjectMapper json, MeterRegistry meters,
                          PlatformTransactionManager txManager, DsaLedgerProperties props, IsolatedWrites isolated) {
         this.isolated = isolated;
         this.jdbc = jdbc;
@@ -72,27 +74,28 @@ public class SecurityAudit {
         record(type, com.abhi.dsaledger.auth.CurrentUser.id(actor), actor.getClaimAsString("username"), details);
     }
 
-    public void record(SecurityEventType type, Long userId, String username) {
+    public void record(SecurityEventType type, @Nullable Long userId, @Nullable String username) {
         record(type, userId, username, Map.of());
     }
 
-    public void record(SecurityEventType type, Long userId, String username, Map<String, ?> details) {
+    public void record(SecurityEventType type, @Nullable Long userId, @Nullable String username,
+                       Map<String, ?> details) {
         HttpServletRequest request = currentRequest();
         String ip = request == null ? null : truncate(request.getRemoteAddr(), 64);
         String userAgent = request == null ? null : truncate(request.getHeader("User-Agent"), 200);
         String detailJson;
         try {
             detailJson = details == null || details.isEmpty() ? null : json.writeValueAsString(details);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             detailJson = null;
         }
         String requestId = MDC.get("requestId");
         String name = truncate(username, 40);
         String detail = detailJson;
-        Runnable insert = () -> jdbc.update("""
+        Runnable insert = () -> jdbc.sql("""
             INSERT INTO security_event (type, user_id, username, ip, user_agent, request_id, details)
             VALUES (?, ?, ?, ?, ?, ?, ?::jsonb)
-            """, type.name(), userId, name, ip, userAgent, requestId, detail);
+            """).param(type.name()).param(userId).param(name).param(ip).param(userAgent).param(requestId).param(detail).update();
         boolean inOuter = TransactionSynchronizationManager.isActualTransactionActive()
             && TransactionSynchronizationManager.isSynchronizationActive();
         if (write(isolated::run, insert, type, userId) && inOuter) {
@@ -108,7 +111,7 @@ public class SecurityAudit {
     }
 
     private boolean write(java.util.function.Consumer<Runnable> tx, Runnable insert, SecurityEventType type,
-                          Long userId) {
+                          @Nullable Long userId) {
         try {
             tx.accept(insert);
             meters.counter("dsaledger.audit.events", "type", type.name()).increment();
@@ -121,7 +124,7 @@ public class SecurityAudit {
     }
 
     /** Newest first. Any filter may be null. */
-    public List<Event> find(Long userId, String type, int limit) {
+    public List<Event> find(@Nullable Long userId, @Nullable String type, int limit) {
         return find(userId, type, null, limit);
     }
 
@@ -129,24 +132,23 @@ public class SecurityAudit {
      * Newest first; with {@code before} (the id of the last event of the previous page), the page after it.
      * Keyset paging: every page is an index range, however deep.
      */
-    public List<Event> find(Long userId, String type, Long before, int limit) {
-        return jdbc.query("""
+    public List<Event> find(@Nullable Long userId, @Nullable String type, @Nullable Long before, int limit) {
+        return jdbc.sql("""
             SELECT id, occurred_at, type, user_id, username, ip, user_agent, request_id, details::text
             FROM security_event
             WHERE (?::bigint IS NULL OR user_id = ?) AND (?::varchar IS NULL OR type = ?)
               AND (?::bigint IS NULL OR id < ?)
             ORDER BY id DESC LIMIT ?
-            """, (rs, i) -> new Event(rs.getLong(1), rs.getTimestamp(2).toInstant(), rs.getString(3),
+            """).param(userId).param(userId).param(type).param(type).param(before).param(before).param(Math.max(1, Math.min(limit, 500))).query((rs, i) -> new Event(rs.getLong(1), rs.getTimestamp(2).toInstant(), rs.getString(3),
                 (Long) rs.getObject(4), rs.getString(5), rs.getString(6), rs.getString(7), rs.getString(8),
-                parse(rs.getString(9))),
-            userId, userId, type, type, before, before, Math.max(1, Math.min(limit, 500)));
+                parse(rs.getString(9)))).list();
     }
 
     @Scheduled(cron = "0 17 4 * * *")
     @SchedulerLock(name = "security-event-purge")
     public void purgeOld() {
-        int n = jdbc.update("DELETE FROM security_event WHERE occurred_at < ?",
-            Timestamp.from(Instant.now().minus(retention)));
+        int n = jdbc.sql("DELETE FROM security_event WHERE occurred_at < ?")
+            .param(Timestamp.from(Instant.now().minus(retention))).update();
         log.info("Purged {} security events older than {}", n, retention);
     }
 
@@ -157,16 +159,16 @@ public class SecurityAudit {
         }
         try {
             return json.readValue(text, Map.class);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             return Map.of();
         }
     }
 
-    private static HttpServletRequest currentRequest() {
+    private static @Nullable HttpServletRequest currentRequest() {
         return RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes a ? a.getRequest() : null;
     }
 
-    static String truncate(String s, int max) {
+    static @Nullable String truncate(@Nullable String s, int max) {
         return s == null || s.length() <= max ? s : s.substring(0, max);
     }
 }

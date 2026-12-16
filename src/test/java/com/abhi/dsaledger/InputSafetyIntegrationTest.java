@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -37,7 +37,7 @@ class InputSafetyIntegrationTest extends IntegrationTestBase {
         JsonNode bad = body(mvc.perform(jsonBody(auth(post("/api/admin/problems/import"), admin),
                 List.of(problem(slug(), "javascript:alert(document.cookie)"))))
             .andExpect(status().isBadRequest()));
-        assertThat(bad.get("title").asText()).isEqualTo("Validation failed");
+        assertThat(bad.get("title").asString()).isEqualTo("Validation failed");
         assertThat(bad.get("errors").toString()).contains("\"field\":\"[0].url\"").contains("must be an http or https URL");
 
         String ok = slug();

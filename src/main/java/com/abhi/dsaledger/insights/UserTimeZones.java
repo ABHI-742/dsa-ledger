@@ -4,28 +4,29 @@ import java.time.DateTimeException;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 /** Each user's time zone (app_user.time_zone, an IANA name such as Europe/Berlin; UTC by default). */
 @Component
 public class UserTimeZones {
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
 
-    public UserTimeZones(JdbcTemplate jdbc) {
+    public UserTimeZones(JdbcClient jdbc) {
         this.jdbc = jdbc;
     }
 
     /** UTC for an unknown user or a name the JVM does not know (time zone data can change between versions). */
     public ZoneId of(long userId) {
-        String name = jdbc.query("SELECT time_zone FROM app_user WHERE id = ?", (rs, i) -> rs.getString(1), userId)
+        String name = jdbc.sql("SELECT time_zone FROM app_user WHERE id = ?").param(userId)
+            .query((rs, i) -> rs.getString(1)).list()
             .stream().findFirst().orElse("UTC");
         return parse(name).orElse(ZoneOffset.UTC);
     }
 
     public void set(long userId, ZoneId zone) {
-        jdbc.update("UPDATE app_user SET time_zone = ? WHERE id = ?", zone.getId(), userId);
+        jdbc.sql("UPDATE app_user SET time_zone = ? WHERE id = ?").param(zone.getId()).param(userId).update();
     }
 
     /** Accepts region names (Asia/Kolkata) and UTC; rejects bare offsets, which ignore daylight saving. */

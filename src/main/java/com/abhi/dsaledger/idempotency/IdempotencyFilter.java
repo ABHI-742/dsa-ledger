@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.idempotency;
 
+import org.jspecify.annotations.Nullable;
+
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -8,7 +10,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -17,7 +19,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
@@ -53,11 +55,11 @@ public class IdempotencyFilter extends OncePerRequestFilter {
     private record Stored(String requestHash, Integer status, String contentType, String body, String headers) {
     }
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final ObjectMapper json;
     private final MeterRegistry meters;
 
-    public IdempotencyFilter(JdbcTemplate jdbc, ObjectMapper json, MeterRegistry meters) {
+    public IdempotencyFilter(JdbcClient jdbc, ObjectMapper json, MeterRegistry meters) {
         this.jdbc = jdbc;
         this.json = json;
         this.meters = meters;
@@ -89,10 +91,10 @@ public class IdempotencyFilter extends OncePerRequestFilter {
         CachedBodyRequest req = new CachedBodyRequest(request);
         String hash = fingerprint(request.getMethod(), request.getRequestURI(), req.body());
 
-        int inserted = jdbc.update("""
+        int inserted = jdbc.sql("""
             INSERT INTO idempotency_key (user_id, idem_key, method, path, request_hash)
             VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
-            """, userId, key, request.getMethod(), request.getRequestURI(), hash);
+            """).param(userId).param(key).param(request.getMethod()).param(request.getRequestURI()).param(hash).update();
         if (inserted == 0 && takeOver(userId, key, hash) == 0) {
             replay(userId, key, hash, request, response);
             return;
@@ -103,16 +105,16 @@ public class IdempotencyFilter extends OncePerRequestFilter {
         try {
             chain.doFilter(req, res);
             if (res.getStatus() < 500 && !carriesCredentials(res)) {
-                jdbc.update("""
+                jdbc.sql("""
                     UPDATE idempotency_key SET status = ?, content_type = ?, body = ?, headers = ?
                     WHERE user_id = ? AND idem_key = ?
-                    """, res.getStatus(), res.getContentType(),
-                    new String(res.getContentAsByteArray(), StandardCharsets.UTF_8), replayedHeaders(res), userId, key);
+                    """).param(res.getStatus()).param(res.getContentType()).param(new String(res.getContentAsByteArray(), StandardCharsets.UTF_8)).param(replayedHeaders(res)).param(userId).param(key).update();
                 stored = true;
             }
         } finally {
             if (!stored) {
-                jdbc.update("DELETE FROM idempotency_key WHERE user_id = ? AND idem_key = ?", userId, key);
+                jdbc.sql("DELETE FROM idempotency_key WHERE user_id = ? AND idem_key = ?").param(userId)
+                    .param(key).update();
             }
             res.copyBodyToResponse();
         }
@@ -121,7 +123,7 @@ public class IdempotencyFilter extends OncePerRequestFilter {
     /** Response headers a repeat must see again; never Set-Cookie or anything request-specific. */
     static final java.util.Set<String> REPLAYED_HEADERS = java.util.Set.of("Location", "Retry-After", "ETag");
 
-    private static String replayedHeaders(HttpServletResponse res) {
+    private static @Nullable String replayedHeaders(HttpServletResponse res) {
         StringBuilder out = new StringBuilder();
         for (String name : REPLAYED_HEADERS) {
             String value = res.getHeader(name);
@@ -134,11 +136,11 @@ public class IdempotencyFilter extends OncePerRequestFilter {
 
     /** Claims a key whose first request (same body) has been "in progress" longer than {@link #ABANDONED}. */
     private int takeOver(long userId, String key, String hash) {
-        int taken = jdbc.update("""
+        int taken = jdbc.sql("""
             UPDATE idempotency_key SET created_at = now()
             WHERE user_id = ? AND idem_key = ? AND request_hash = ? AND status IS NULL
               AND created_at < now() - make_interval(secs => ?)
-            """, userId, key, hash, ABANDONED.toSeconds());
+            """).param(userId).param(key).param(hash).param(ABANDONED.toSeconds()).update();
         if (taken > 0) {
             meters.counter("dsaledger.idempotency", "outcome", "taken_over").increment();
         }
@@ -155,12 +157,11 @@ public class IdempotencyFilter extends OncePerRequestFilter {
 
     private void replay(long userId, String key, String hash, HttpServletRequest request, HttpServletResponse response)
         throws IOException {
-        List<Stored> rows = jdbc.query("""
+        List<Stored> rows = jdbc.sql("""
             SELECT request_hash, status, content_type, body, headers FROM idempotency_key
             WHERE user_id = ? AND idem_key = ?
-            """, (rs, i) -> new Stored(rs.getString(1), (Integer) rs.getObject(2), rs.getString(3), rs.getString(4),
-                rs.getString(5)),
-            userId, key);
+            """).param(userId).param(key).query((rs, i) -> new Stored(rs.getString(1), (Integer) rs.getObject(2), rs.getString(3), rs.getString(4),
+                rs.getString(5))).list();
         if (rows.isEmpty()) { // the first request failed with a 5xx and released the key just now
             problem(request, response, HttpStatus.CONFLICT, "a request with this " + HEADER + " just failed; retry");
             return;

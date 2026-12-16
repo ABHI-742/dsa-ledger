@@ -6,10 +6,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.http.MediaType;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import org.springframework.web.client.RestClient;
 
 /**
@@ -23,7 +22,7 @@ public class OpenAiChatClient implements LlmClient {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    private final RestClient http;
+    private final OpenAiApi api;
     private final String model;
     private final int maxTokens;
     private final boolean tools;
@@ -33,7 +32,7 @@ public class OpenAiChatClient implements LlmClient {
     }
 
     public OpenAiChatClient(RestClient http, String model, int maxTokens, boolean tools) {
-        this.http = http;
+        this.api = com.abhi.dsaledger.config.HttpServices.client(http, OpenAiApi.class);
         this.model = model;
         this.maxTokens = maxTokens;
         this.tools = tools;
@@ -51,11 +50,7 @@ public class OpenAiChatClient implements LlmClient {
 
     @Override
     public Chat.Reply chat(Chat.Request request) {
-        JsonNode body = http.post().uri("/chat/completions")
-            .contentType(MediaType.APPLICATION_JSON)
-            .body(requestBody(request))
-            .retrieve()
-            .body(JsonNode.class);
+        JsonNode body = api.chatCompletions(requestBody(request));
         if (body == null) {
             throw new IllegalStateException("chat completion response was empty");
         }
@@ -99,16 +94,16 @@ public class OpenAiChatClient implements LlmClient {
     private static Chat.Reply reply(JsonNode body) {
         JsonNode choice = body.path("choices").path(0);
         JsonNode message = choice.path("message");
-        String text = message.path("content").isTextual() ? message.path("content").asText().trim() : "";
+        String text = message.path("content").isString() ? message.path("content").asString().trim() : "";
         List<Chat.ToolCall> calls = new ArrayList<>();
         for (JsonNode c : message.path("tool_calls")) {
-            calls.add(new Chat.ToolCall(c.path("id").asText(), c.path("function").path("name").asText(),
-                parse(c.path("function").path("arguments").asText("{}"))));
+            calls.add(new Chat.ToolCall(c.path("id").asString(), c.path("function").path("name").asString(),
+                parse(c.path("function").path("arguments").asString("{}"))));
         }
         if (text.isEmpty() && calls.isEmpty()) {
             throw new IllegalStateException("chat completion response had no message content");
         }
-        String raw = choice.path("finish_reason").asText("");
+        String raw = choice.path("finish_reason").asString("");
         String stop = switch (raw) {
             case "stop" -> "end";
             case "tool_calls", "function_call" -> "tool_use";
@@ -126,7 +121,7 @@ public class OpenAiChatClient implements LlmClient {
     private static JsonNode parse(String arguments) {
         try {
             return JSON.readTree(arguments.isBlank() ? "{}" : arguments);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             return JSON.getNodeFactory().textNode(arguments);
         }
     }
@@ -134,7 +129,7 @@ public class OpenAiChatClient implements LlmClient {
     private static String write(JsonNode node) {
         try {
             return JSON.writeValueAsString(node);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException(e);
         }
     }

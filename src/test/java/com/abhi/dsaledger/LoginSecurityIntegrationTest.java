@@ -11,7 +11,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.util.Map;
 import java.util.UUID;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
@@ -72,7 +72,7 @@ class LoginSecurityIntegrationTest extends IntegrationTestBase {
         JsonNode noUser = body(mvc.perform(jsonBody(post("/api/auth/login"),
             Map.of("username", name("ghost"), "password", "not-the-password"))).andExpect(status().isUnauthorized()));
         assertThat(wrongPw.get("detail")).isEqualTo(noUser.get("detail"));
-        assertThat(wrongPw.get("detail").asText()).isEqualTo("invalid username or password");
+        assertThat(wrongPw.get("detail").asString()).isEqualTo("invalid username or password");
     }
 
     @Test
@@ -80,9 +80,9 @@ class LoginSecurityIntegrationTest extends IntegrationTestBase {
         String user = name("policy");
         JsonNode common = body(mvc.perform(jsonBody(post("/api/auth/register"),
             Map.of("username", user, "password", "Password123"))).andExpect(status().isBadRequest()));
-        assertThat(common.get("title").asText()).isEqualTo("Validation failed");
+        assertThat(common.get("title").asString()).isEqualTo("Validation failed");
         assertThat(common.get("errors").toString()).contains("\"field\":\"password\"").contains("is too common");
-        assertThat(common.get("requestId").asText()).isNotBlank();
+        assertThat(common.get("requestId").asString()).isNotBlank();
 
         JsonNode both = body(mvc.perform(jsonBody(post("/api/auth/register"),
             Map.of("username", "bad name!", "password", "short"))).andExpect(status().isBadRequest()));

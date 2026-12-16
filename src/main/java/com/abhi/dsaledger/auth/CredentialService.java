@@ -1,6 +1,6 @@
 package com.abhi.dsaledger.auth;
 
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -14,11 +14,11 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 @Service
 public class CredentialService {
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final RefreshTokenService refreshTokens;
     private final SessionVersions versions;
 
-    public CredentialService(JdbcTemplate jdbc, RefreshTokenService refreshTokens, SessionVersions versions) {
+    public CredentialService(JdbcClient jdbc, RefreshTokenService refreshTokens, SessionVersions versions) {
         this.jdbc = jdbc;
         this.refreshTokens = refreshTokens;
         this.versions = versions;
@@ -30,23 +30,22 @@ public class CredentialService {
     /** Stores the new hash, clears "password change required" and ends every session. */
     @Transactional
     public Ended replacePassword(long userId, String newHash) {
-        Integer version = jdbc.queryForObject("""
+        int version = jdbc.sql("""
             UPDATE app_user SET password_hash = ?, token_version = token_version + 1, password_change_required = FALSE,
                 unsubscribe_secret = replace(gen_random_uuid()::text, '-', '') -- old unsubscribe links stop working
             WHERE id = ? RETURNING token_version
-            """, Integer.class, newHash, userId);
+            """).param(newHash).param(userId).query(Integer.class).single();
         return finish(userId, version);
     }
 
     /** "Log out everywhere": every session and access token of the user, without touching the password. */
     @Transactional
     public Ended endAllSessions(long userId) {
-        Integer version = jdbc.queryForObject(
-            """
+        int version = jdbc.sql("""
             UPDATE app_user SET token_version = token_version + 1,
                 unsubscribe_secret = replace(gen_random_uuid()::text, '-', '')
             WHERE id = ? RETURNING token_version
-            """, Integer.class, userId);
+            """).param(userId).query(Integer.class).single();
         return finish(userId, version);
     }
 
@@ -57,15 +56,14 @@ public class CredentialService {
      */
     @Transactional
     public void changeRole(long userId, String role) {
-        Integer version = jdbc.queryForObject(
-            "UPDATE app_user SET role = ?, token_version = token_version + 1 WHERE id = ? RETURNING token_version",
-            Integer.class, role, userId);
+        int version = jdbc.sql("UPDATE app_user SET role = ?, token_version = token_version + 1 WHERE id = ? RETURNING token_version")
+            .param(role).param(userId).query(Integer.class).single();
         publishAfterCommit(userId, new SessionVersions.UserState(version, role));
     }
 
     private Ended finish(long userId, int version) {
         int sessions = refreshTokens.revokeAll(userId);
-        String role = jdbc.queryForObject("SELECT role FROM app_user WHERE id = ?", String.class, userId);
+        String role = jdbc.sql("SELECT role FROM app_user WHERE id = ?").param(userId).query(String.class).single();
         publishAfterCommit(userId, new SessionVersions.UserState(version, role));
         return new Ended(version, sessions);
     }

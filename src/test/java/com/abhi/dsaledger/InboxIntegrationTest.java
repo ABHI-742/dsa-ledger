@@ -9,7 +9,7 @@ import java.util.Map;
 
 import com.abhi.dsaledger.notify.NotificationType;
 import com.abhi.dsaledger.notify.Notifications;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 
@@ -36,9 +36,9 @@ class InboxIntegrationTest extends IntegrationTestBase {
         notifications.queue(id, NotificationType.SESSION_REUSED, Map.of("revokedTokens", 2));
 
         JsonNode inbox = body(mvc.perform(auth(get("/api/me/inbox"), token)).andExpect(status().isOk()));
-        assertThat(inbox.findValuesAsText("type")).containsExactly("SESSION_REUSED", "SYNC_FAILED");
-        assertThat(inbox.get(1).get("title").asText()).isEqualTo("LeetCode sync failed");
-        assertThat(inbox.get(1).get("body").asText()).contains("someone").contains("HTTP 502");
+        assertThat(inbox.findValuesAsString("type")).containsExactly("SESSION_REUSED", "SYNC_FAILED");
+        assertThat(inbox.get(1).get("title").asString()).isEqualTo("LeetCode sync failed");
+        assertThat(inbox.get(1).get("body").asString()).contains("someone").contains("HTTP 502");
         assertThat(inbox.get(1).get("readAt").isNull()).isTrue();
         assertThat(body(mvc.perform(auth(get("/api/me/inbox/unread-count"), token))).get("unread").asInt())
             .isEqualTo(2);
@@ -49,12 +49,12 @@ class InboxIntegrationTest extends IntegrationTestBase {
         mvc.perform(auth(post("/api/me/inbox/" + first + "/read"), other)).andExpect(status().isNotFound());
         mvc.perform(auth(post("/api/me/inbox/" + first + "/read"), token)).andExpect(status().isNoContent());
         JsonNode unread = body(mvc.perform(auth(get("/api/me/inbox").param("unread", "true"), token)));
-        assertThat(unread.findValuesAsText("type")).containsExactly("SESSION_REUSED");
+        assertThat(unread.findValuesAsString("type")).containsExactly("SESSION_REUSED");
 
         // Paging backwards from the newest.
         JsonNode older = body(mvc.perform(auth(get("/api/me/inbox").param("before",
-            inbox.get(0).get("id").asText()), token)));
-        assertThat(older.findValuesAsText("type")).containsExactly("SYNC_FAILED");
+            inbox.get(0).get("id").asString()), token)));
+        assertThat(older.findValuesAsString("type")).containsExactly("SYNC_FAILED");
 
         assertThat(body(mvc.perform(auth(post("/api/me/inbox/read-all"), token))).get("marked").asInt())
             .isEqualTo(1);
@@ -63,7 +63,7 @@ class InboxIntegrationTest extends IntegrationTestBase {
 
         // The email delivery log lists only email: the two queued emails, not the inbox copies.
         JsonNode log = body(mvc.perform(auth(get("/api/me/notifications"), token)));
-        assertThat(log.findValuesAsText("type")).containsExactlyInAnyOrder("SESSION_REUSED", "SYNC_FAILED",
+        assertThat(log.findValuesAsString("type")).containsExactlyInAnyOrder("SESSION_REUSED", "SYNC_FAILED",
             "PASSWORD_RESET");
         mvc.perform(get("/api/me/inbox")).andExpect(status().isUnauthorized());
     }

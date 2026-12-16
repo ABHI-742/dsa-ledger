@@ -1,12 +1,14 @@
 package com.abhi.dsaledger.agent;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 
 /** Checks tool arguments written by the model. Anything unexpected is refused, not guessed at. */
 public final class ToolArgs {
@@ -29,8 +31,7 @@ public final class ToolArgs {
         if (!input.isObject()) {
             throw new Invalid("arguments must be a JSON object");
         }
-        for (Iterator<String> it = input.fieldNames(); it.hasNext(); ) {
-            String f = it.next();
+        for (String f : input.propertyNames()) {
             if (!allowed.contains(f)) {
                 throw new Invalid("unknown argument: " + f);
             }
@@ -46,22 +47,22 @@ public final class ToolArgs {
         return v;
     }
 
-    public static String optionalString(JsonNode in, String field, int maxLength) {
+    public static @Nullable String optionalString(JsonNode in, String field, int maxLength) {
         JsonNode v = in.get(field);
         if (v == null || v.isNull()) {
             return null;
         }
-        if (!v.isTextual()) {
+        if (!v.isString()) {
             throw new Invalid(field + " must be a string");
         }
-        String s = v.asText().trim();
+        String s = v.asString().trim();
         if (s.length() > maxLength) {
             throw new Invalid(field + " must be at most " + maxLength + " characters");
         }
         return s.isEmpty() ? null : s;
     }
 
-    public static Integer optionalInt(JsonNode in, String field, int min, int max) {
+    public static @Nullable Integer optionalInt(JsonNode in, String field, int min, int max) {
         JsonNode v = in.get(field);
         if (v == null || v.isNull()) {
             return null;
@@ -87,7 +88,7 @@ public final class ToolArgs {
         return v.asBoolean();
     }
 
-    public static String optionalEnum(JsonNode in, String field, List<String> values) {
+    public static @Nullable String optionalEnum(JsonNode in, String field, List<String> values) {
         String v = optionalString(in, field, 40);
         if (v != null && !values.contains(v)) {
             throw new Invalid(field + " must be one of " + values);

@@ -1,9 +1,11 @@
 package com.abhi.dsaledger.sync;
 
+import org.jspecify.annotations.Nullable;
+
 import com.abhi.dsaledger.jobs.Job;
 import com.abhi.dsaledger.jobs.JobHandler;
 import com.abhi.dsaledger.web.ApiException;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.springframework.stereotype.Component;
 
 /**
@@ -46,7 +48,7 @@ public class LeetCodeSyncJob implements JobHandler {
     }
 
     @Override
-    public void onDead(JsonNode payload, String error) {
+    public void onDead(JsonNode payload, @Nullable String error) {
         sync.markFailed(payload.path("userId").asLong(), error);
     }
 }

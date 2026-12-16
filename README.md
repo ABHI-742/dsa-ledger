@@ -50,7 +50,7 @@ PostgreSQL with pgvector and Redis are expected as managed services. Create the 
 
 - **Problem catalog.** 50 well-known problems are seeded by a Flyway migration. Filter by difficulty, topic and title, with pagination. Staff bulk-import more as JSON; imports upsert by slug.
 - **Progress.** Mark a problem solved or unsolved. Marking is idempotent: 201 the first time, 200 after that.
-- **LeetCode sync as a background job.** Link a public LeetCode username; `POST /api/me/sync` queues a job and returns 202 with its id. Accepted submissions are matched to the catalog by slug and recorded once, keeping the earliest acceptance. Network and server errors are retried with exponential backoff; "user does not exist" fails at once. Calls go through a circuit breaker and a client-side rate limit.
+- **LeetCode sync as a background job.** Link a public LeetCode username; `POST /api/me/sync` queues a job and returns 202 with its id. Accepted submissions are matched to the catalog by slug and recorded once, keeping the earliest acceptance. Network and gateway errors (502, 503, 504) are first retried twice within the call (Spring's `RetryTemplate`), then the job retries with exponential backoff; "user does not exist" fails at once. Calls go through a circuit breaker and a client-side rate limit.
 - **Leaderboards.** Easy 1, Medium 3, Hard 5 points per solve. Ties share a rank (1, 2, 2, 4) and are ordered by who got there first. The global board and "my rank" come from a Redis sorted set; cohort boards (joined with an 8-character code, visible to members only) come from SQL.
 - **Insights.** Per learner: solved counts, coverage per topic, the three weakest topics, streaks (in the learner's time zone), five suggested next problems from the weak topics, and lectures tagged with them. With an LLM configured, `?narrative=true` adds a short coaching paragraph.
 - **Lecture Q&A (hybrid RAG)** and the **assistant with tools**: see the [next section](#lecture-qa-and-the-assistant).
@@ -173,7 +173,9 @@ It separates faithful from invented answers completely, and misses contradiction
 
 ## Tests
 
-`./mvnw verify` runs 296 tests in 64 classes, including starting the PostgreSQL and Redis containers. No real external API is called.
+`./mvnw verify` runs 303 tests in 66 classes, including starting the PostgreSQL and Redis containers. No real external API is called.
+
+The build also checks null safety: every main package is `@NullMarked` (JSpecify), and NullAway (through Error Prone) fails the compile when a value that may be null is used without a check. Values that may be null are marked `@Nullable`.
 
 - **Unit:** transcript parsing and chunking; the WordPiece tokenizer (token ids match the reference tokenizer); MiniLM embeddings (related sentences score higher than unrelated); the cross-encoder (scores match the model card's reference within 0.05); Reciprocal Rank Fusion; reranking (the best candidates reordered, the top k kept); confidence levels; citation parsing; groundedness of single claims; the hashing embedder; insights rules (streak days in the learner's time zone); extractive answers and deep links; backoff timing and its cap; GCRA (burst, sustained rate, no banking of idle time); the LeetCode circuit breaker (opens on outages, not on unknown users); which links count as safe (`javascript:`, `data:`, user info, hidden whitespace refused). The LeetCode, OpenAI-compatible and Anthropic clients run against canned HTTP responses, including tool calls, tool results, stop reasons and token usage; the LLM wrapper's metrics and circuit breaker; the cache encodings.
 - **Integration (Testcontainers: `pgvector/pgvector:pg16`, `redis:7-alpine`),** with the real Flyway migrations and seed:
@@ -240,6 +242,7 @@ All optional environment variables:
 | `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | | Model and key are required when a provider is set |
 | `LLM_TOOLS` | `true` | Send tools to the provider; `false` for an OpenAI-compatible server without tool support |
 | `LLM_PROMPT_CACHE` | `true` | Anthropic: mark the system prompt and tools cacheable |
+| `LLM_MAX_CONCURRENT` | `16` | Model calls in flight at once per instance; further questions wait their turn |
 | `AI_BUDGET_ENABLED` | `true` | Enforce daily model budgets (usage is recorded either way) |
 | `AI_BUDGET_USER_TOKENS`, `AI_BUDGET_MODERATOR_TOKENS`, `AI_BUDGET_ADMIN_TOKENS` | `200000`, `1000000`, `1000000` | Daily input + output tokens per role; prices per model under `dsaledger.ai-budget.prices` |
 | `AGENT_ENABLED` | `true` | Answer with the tool loop when the LLM supports tools; `false` keeps one retrieval and one call |
@@ -277,9 +280,11 @@ All optional environment variables:
 | `CORS_ALLOWED_ORIGINS` | empty | Comma-separated origins of other frontends allowed to call the API (no wildcard, no credentials) |
 | `MAX_REQUEST_BODY`, `MAX_ADMIN_REQUEST_BODY` | `1MB`, `8MB` | Largest request body; the admin limit applies under `/api/admin` (transcripts, imports) |
 | **Telemetry** | | |
-| `MANAGEMENT_OTLP_TRACING_ENDPOINT`, `TRACING_SAMPLE_PROBABILITY` | unset, `0.1` | Trace export over OTLP/HTTP |
+| `MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT`, `TRACING_SAMPLE_PROBABILITY` | unset, `0.1` | Trace export over OTLP/HTTP |
 
 ## API overview
+
+Clients may send `API-Version: 1` (Spring Framework 7 API versioning); without the header a request gets version 1, and a version the server does not support is answered 400.
 
 | Method and path | Who | Purpose |
 |---|---|---|
@@ -321,7 +326,7 @@ All optional environment variables:
 
 ## Tech stack
 
-Java 21 (virtual threads), Spring Boot 3.4 (Web, Data JPA, JDBC, Security with the OAuth2 resource server, Validation, Actuator, Data Redis), PostgreSQL 16 with pgvector (HNSW) and full-text search, Flyway, Redis 7, ONNX Runtime with all-MiniLM-L6-v2, Resilience4j, ShedLock, Micrometer with Prometheus and OpenTelemetry (OTLP), springdoc-openapi, JUnit 5, Testcontainers, k6, Docker Compose, Kubernetes (kustomize) and GitHub Actions.
+Java 21 (virtual threads), Spring Boot 4.0 and Spring Framework 7 (Web MVC with API versioning, declarative @HttpExchange clients on RestClient, built-in retries and concurrency limits, Data JPA, JDBC, Security with the OAuth2 resource server, Validation, Actuator, Data Redis), PostgreSQL 16 with pgvector (HNSW) and full-text search, Flyway, Redis 7, ONNX Runtime with all-MiniLM-L6-v2, Resilience4j, ShedLock, JSpecify with NullAway, Micrometer with Prometheus and OpenTelemetry (OTLP), springdoc-openapi, JUnit 5, Testcontainers, k6, Docker Compose, Kubernetes (kustomize) and GitHub Actions.
 
 ## Limitations
 

@@ -2,7 +2,7 @@ package com.abhi.dsaledger.agent;
 
 import java.util.Map;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 
 /**
  * A read-only tool the lecture assistant's model may call. Every tool runs with the asking user's identity and

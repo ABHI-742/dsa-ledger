@@ -19,8 +19,8 @@ import com.abhi.dsaledger.ai.Chat;
 import com.abhi.dsaledger.ai.LlmClient;
 import com.abhi.dsaledger.ai.ObservedLlmClient;
 import com.abhi.dsaledger.rag.LectureService;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import org.junit.jupiter.api.AfterAll;
@@ -168,7 +168,7 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
         MODEL.replies.add(answer("It halves the range each step [S1]."));
         JsonNode first = body(mvc.perform(jsonBody(auth(post("/api/lectures/ask"), learner),
             Map.of("question", "Why does binary search halve? (budget test)"))).andExpect(status().isOk()));
-        assertThat(first.get("mode").asText()).isEqualTo("agent");
+        assertThat(first.get("mode").asString()).isEqualTo("agent");
 
         // Two calls: (120 + 15) + (300 + 40) = 475 tokens, over the 400 budget.
         JsonNode usage = body(mvc.perform(auth(get("/api/me/llm-usage"), learner)));
@@ -176,13 +176,13 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
         assertThat(usage.get("usedToday").asLong()).isEqualTo(475);
         assertThat(usage.get("remainingToday").asLong()).isZero();
         assertThat(usage.get("days").get(0).get("calls").asInt()).isEqualTo(2);
-        assertThat(usage.get("days").get(0).get("purpose").asText()).isEqualTo("agent");
+        assertThat(usage.get("days").get(0).get("purpose").asString()).isEqualTo("agent");
 
         // Spent: no model call (nothing is scripted, so one would fail), the passages answer instead.
         JsonNode second = body(mvc.perform(jsonBody(auth(post("/api/lectures/ask"), learner),
             Map.of("question", "What does binary search need? (budget test 2)"))).andExpect(status().isOk()));
-        assertThat(second.get("mode").asText()).isEqualTo("extractive");
-        assertThat(second.get("fallback").asText()).isEqualTo("daily_ai_budget_reached");
+        assertThat(second.get("mode").asString()).isEqualTo("extractive");
+        assertThat(second.get("fallback").asString()).isEqualTo("daily_ai_budget_reached");
         assertThat(MODEL.requests).hasSize(2);
         body(mvc.perform(jsonBody(auth(post("/api/lectures/ask"), learner),
             Map.of("question", "What does binary search need? (budget test 3)"))).andExpect(status().isOk()));
@@ -192,13 +192,13 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
             .isEqualTo(1);
         JsonNode inbox = body(mvc.perform(auth(get("/api/me/inbox"), learner)));
         assertThat(inbox).hasSize(1);
-        assertThat(inbox.get(0).get("type").asText()).isEqualTo("AI_BUDGET_REACHED");
+        assertThat(inbox.get(0).get("type").asString()).isEqualTo("AI_BUDGET_REACHED");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM notification n JOIN app_user u ON u.id = n.user_id "
             + "WHERE u.username = ? AND n.channel = 'EMAIL'", Integer.class, usernameOf(learner))).isZero();
 
         // The admin view lists the learner, and the change was audited.
         JsonNode all = body(mvc.perform(auth(get("/api/admin/llm-usage"), admin)));
-        assertThat(all.findValuesAsText("username")).contains(usernameOf(learner));
+        assertThat(all.findValuesAsString("username")).contains(usernameOf(learner));
         mvc.perform(auth(get("/api/admin/llm-usage"), learner)).andExpect(status().isForbidden());
         assertThat(jdbc.queryForObject("SELECT count(*) FROM security_event WHERE type = 'LLM_BUDGET_CHANGED' "
             + "AND details->>'user' = ?", Integer.class, String.valueOf(id))).isEqualTo(1);
@@ -211,15 +211,15 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
 
         JsonNode a = ask(Map.of("question", "Why is binary search logarithmic? (agent test 1)"));
 
-        assertThat(a.get("mode").asText()).isEqualTo("agent");
-        assertThat(a.get("answer").asText()).contains("[S1]");
+        assertThat(a.get("mode").asString()).isEqualTo("agent");
+        assertThat(a.get("answer").asString()).contains("[S1]");
         assertThat(a.get("cached").asBoolean()).isFalse();
         assertThat(a.get("toolCalls")).hasSize(1);
-        assertThat(a.get("toolCalls").get(0).get("tool").asText()).isEqualTo("search_lectures");
-        assertThat(a.get("toolCalls").get(0).get("outcome").asText()).isEqualTo("ok");
+        assertThat(a.get("toolCalls").get(0).get("tool").asString()).isEqualTo("search_lectures");
+        assertThat(a.get("toolCalls").get(0).get("outcome").asString()).isEqualTo("ok");
         assertThat(a.get("sources").get(0).get("n").asInt()).isEqualTo(1);
         // Other test classes share the database, so any binary search lecture may rank first.
-        assertThat(a.get("sources").get(0).get("title").asText()).containsIgnoringCase("binary search");
+        assertThat(a.get("sources").get(0).get("title").asString()).containsIgnoringCase("binary search");
 
         // The first request offered every tool; the second carried the passages back as a tool result.
         assertThat(MODEL.requests.get(0).tools()).extracting(Chat.Tool::name)
@@ -241,10 +241,10 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
         JsonNode a = ask(Map.of("question", "Why is binary search logarithmic? (agent checks test)"));
 
         // Hashing embedder, no reranker in tests: confidence is the best similarity, reported without a level.
-        assertThat(a.get("confidence").get("basis").asText()).isEqualTo("similarity");
+        assertThat(a.get("confidence").get("basis").asString()).isEqualTo("similarity");
         assertThat(a.get("confidence").get("score").asDouble()).isPositive();
         // [S9] was never given to the model.
-        assertThat(a.get("citations").get("outcome").asText()).isEqualTo("unknown_source");
+        assertThat(a.get("citations").get("outcome").asString()).isEqualTo("unknown_source");
         assertThat(a.get("citations").get("unknown")).extracting(JsonNode::asInt).containsExactly(9);
         assertThat(a.get("citations").get("cited")).extracting(JsonNode::asInt).containsExactly(1);
         // The invented sentence is the unsupported half.
@@ -262,7 +262,7 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
 
         JsonNode again = ask(q); // nothing scripted: a model call would fail the test
         assertThat(again.get("cached").asBoolean()).isTrue();
-        assertThat(again.get("answer").asText()).isEqualTo("It compares with the middle element [S1].");
+        assertThat(again.get("answer").asString()).isEqualTo("It compares with the middle element [S1].");
         assertThat(MODEL.requests).hasSize(2);
 
         // Re-indexing a lecture invalidates every cached answer.
@@ -278,14 +278,14 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
         MODEL.replies.add(call("find_problems", "{\"topic\":\"binary-search\",\"unsolved_only\":true,\"limit\":3}"));
         MODEL.replies.add(answer("Try the binary search problems you have not solved."));
         JsonNode first = ask(q);
-        assertThat(first.get("toolCalls")).extracting(t -> t.get("tool").asText())
+        assertThat(first.get("toolCalls")).extracting(t -> t.get("tool").asString())
             .containsExactly("get_my_progress", "find_problems");
         assertThat(lastResults().get(0).content()).contains("\"problems\"").contains("\"solved\":false");
 
         MODEL.replies.add(answer("Second, uncached answer."));
         JsonNode second = ask(q);
         assertThat(second.get("cached").asBoolean()).isFalse();
-        assertThat(second.get("answer").asText()).isEqualTo("Second, uncached answer.");
+        assertThat(second.get("answer").asString()).isEqualTo("Second, uncached answer.");
     }
 
     @Test
@@ -297,7 +297,7 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
 
         JsonNode a = ask(Map.of("question", "Tell me about graphs (agent errors test)", "lectureId", graphsId));
 
-        assertThat(a.get("toolCalls")).extracting(t -> t.get("outcome").asText())
+        assertThat(a.get("toolCalls")).extracting(t -> t.get("outcome").asString())
             .containsExactly("invalid", "unknown", "invalid");
         List<Chat.Message> history = MODEL.requests.get(3).messages();
         assertThat(((Chat.ToolResults) history.get(2)).results().get(0).content())
@@ -320,7 +320,7 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
         assertThat(MODEL.requests).hasSize(5); // max-steps
         assertThat(MODEL.requests.subList(0, 4)).allMatch(r -> !r.forceAnswer());
         assertThat(MODEL.requests.get(4).forceAnswer()).isTrue();
-        assertThat(a.get("answer").asText()).isEqualTo("Answer from what I found.");
+        assertThat(a.get("answer").asString()).isEqualTo("Answer from what I found.");
         assertThat(a.get("toolCalls")).hasSize(4);
     }
 
@@ -333,8 +333,8 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
 
         JsonNode a = ask(Map.of("question", "How does breadth-first search use a queue? (agent fallback test)"));
 
-        assertThat(a.get("mode").asText()).isEqualTo("extractive");
-        assertThat(a.get("fallback").asText()).isEqualTo("llm_error");
+        assertThat(a.get("mode").asString()).isEqualTo("extractive");
+        assertThat(a.get("fallback").asString()).isEqualTo("llm_error");
         assertThat(a.get("sources")).isNotEmpty();
         assertThat(a.get("toolCalls")).hasSize(1);
         assertThat(a.get("cached").asBoolean()).isFalse();
@@ -355,8 +355,8 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
         JsonNode a = ask(Map.of("question", "What does binary search need? (agent budget test)"));
 
         assertThat(MODEL.requests).hasSize(1);
-        assertThat(a.get("fallback").asText()).isEqualTo("time_budget");
-        assertThat(a.get("mode").asText()).isEqualTo("extractive");
+        assertThat(a.get("fallback").asString()).isEqualTo("time_budget");
+        assertThat(a.get("mode").asString()).isEqualTo("extractive");
         assertThat(a.get("toolCalls")).hasSize(1); // the tool the slow turn asked for still ran
         assertThat(a.get("sources")).isNotEmpty();
         assertThat(a.get("cached").asBoolean()).isFalse();
@@ -368,7 +368,7 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
         MODEL.replies.add(req -> new Chat.Reply("Binary search halves the range each", List.of(), "max_tokens",
             Chat.Usage.NONE));
         JsonNode a = ask(q);
-        assertThat(a.get("mode").asText()).isEqualTo("agent");
+        assertThat(a.get("mode").asString()).isEqualTo("agent");
         assertThat(a.get("truncated").asBoolean()).isTrue();
         assertThat(a.get("fallback").isNull()).isTrue();
 
@@ -393,7 +393,7 @@ class LectureAgentIntegrationTest extends IntegrationTestBase {
         JsonNode a = ask(Map.of("question", "How does binary search work? (agent cut tool call test)"));
 
         assertThat(a.get("toolCalls")).isEmpty();
-        assertThat(a.get("fallback").asText()).isEqualTo("truncated");
+        assertThat(a.get("fallback").asString()).isEqualTo("truncated");
         assertThat(a.get("sources")).isNotEmpty(); // quoted from a fresh search instead
         assertThat(MODEL.requests).hasSize(1);
     }

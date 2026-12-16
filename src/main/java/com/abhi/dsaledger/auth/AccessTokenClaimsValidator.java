@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.auth;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -72,7 +74,7 @@ public class AccessTokenClaimsValidator implements OAuth2TokenValidator<Jwt> {
                 null));
     }
 
-    private static boolean isUuid(Object value) {
+    private static boolean isUuid(@Nullable Object value) {
         if (!(value instanceof String s) || s.length() != 36) {
             return false;
         }

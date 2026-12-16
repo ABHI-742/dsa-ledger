@@ -3,7 +3,7 @@ package com.abhi.dsaledger.mail;
 import java.util.Map;
 
 import com.abhi.dsaledger.jobs.JobHandler;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.springframework.stereotype.Component;
 
 /**
@@ -31,11 +31,11 @@ public class AccountEmailJob implements JobHandler {
     public Object handle(JsonNode payload, Context ctx) {
         AccountEmails.Kind kind;
         try {
-            kind = AccountEmails.Kind.valueOf(payload.path("kind").asText());
+            kind = AccountEmails.Kind.valueOf(payload.path("kind").asString());
         } catch (IllegalArgumentException e) {
             // Retrying cannot fix a payload: fail once, not once per attempt.
             throw new com.abhi.dsaledger.jobs.Job.PermanentFailure("unknown account email kind: "
-                + payload.path("kind").asText());
+                + payload.path("kind").asString());
         }
         emails.send(payload.path("userId").asLong(), kind);
         return Map.of("forwarded", kind.name());

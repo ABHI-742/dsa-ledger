@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.auth;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Instant;
 import java.util.Map;
 
@@ -64,7 +66,8 @@ public class AuthController {
      * if unused, never later than the session's absolute limit.
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    public record TokenResponse(String token, String refreshToken, Instant refreshTokenExpiresAt, long expiresIn,
+    public record TokenResponse(String token, @Nullable String refreshToken, @Nullable Instant refreshTokenExpiresAt,
+                                long expiresIn,
                                 String username, String role, boolean passwordChangeRequired) {
 
         TokenResponse withoutRefreshToken() {
@@ -106,7 +109,7 @@ public class AuthController {
             throw ApiException.conflict("username already taken");
         }
         // Hashing takes a quarter of a second on purpose: do it before the transaction holds a pooled connection.
-        String hash = passwordEncoder.encode(req.password());
+        String hash = java.util.Objects.requireNonNull(passwordEncoder.encode(req.password()));
         return registerTx.execute(status -> createAccount(req, hash, http, response));
     }
 

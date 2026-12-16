@@ -34,13 +34,13 @@ public interface BreachedPasswords {
 
         private static final Logger log = LoggerFactory.getLogger(Hibp.class);
 
-        private final RestClient http;
+        private final PwnedPasswordsApi api;
         private final CircuitBreaker breaker;
         private final MeterRegistry meters;
 
         /** {@code http} has the API's base URL, a User-Agent, and connect/read timeouts. */
         public Hibp(RestClient http, CircuitBreaker breaker, MeterRegistry meters) {
-            this.http = http;
+            this.api = com.abhi.dsaledger.config.HttpServices.client(http, PwnedPasswordsApi.class);
             this.breaker = breaker;
             this.meters = meters;
         }
@@ -51,8 +51,7 @@ public interface BreachedPasswords {
             String prefix = sha1.substring(0, 5);
             String suffix = sha1.substring(5);
             try {
-                String body = breaker.executeSupplier(() -> http.get().uri("/range/{prefix}", prefix)
-                    .header("Add-Padding", "true").retrieve().body(String.class));
+                String body = breaker.executeSupplier(() -> api.range(prefix));
                 long seen = 0;
                 for (String line : body == null ? new String[0] : body.split("\r?\n")) {
                     int colon = line.indexOf(':');

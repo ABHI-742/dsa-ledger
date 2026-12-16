@@ -13,7 +13,7 @@ import java.util.Map;
 
 import com.abhi.dsaledger.jobs.Job;
 import com.abhi.dsaledger.mail.AccountEmailJob;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
@@ -33,7 +33,7 @@ class ApiPolishIntegrationTest extends IntegrationTestBase {
         JsonNode cohort = body(mvc.perform(jsonBody(auth(post("/api/cohorts"), owner), Map.of("name", "Graphs club")))
             .andExpect(status().isCreated()));
         long id = cohort.get("id").asLong();
-        mvc.perform(jsonBody(auth(post("/api/cohorts/join"), member), Map.of("code", cohort.get("joinCode").asText())))
+        mvc.perform(jsonBody(auth(post("/api/cohorts/join"), member), Map.of("code", cohort.get("joinCode").asString())))
             .andExpect(status().isOk()).andExpect(jsonPath("$.members").value(2));
 
         // Not a member: 404, as on the cohort's leaderboard, rather than a silent 204.

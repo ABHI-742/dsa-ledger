@@ -8,7 +8,7 @@ import java.util.Set;
 import com.abhi.dsaledger.rag.Confidence;
 import com.abhi.dsaledger.rag.LectureService;
 import com.abhi.dsaledger.rag.LectureService.Source;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.springframework.stereotype.Component;
 
 /** Hybrid search over lecture transcripts, the same retrieval the one-shot answer uses. */

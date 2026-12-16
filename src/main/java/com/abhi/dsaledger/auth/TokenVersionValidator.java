@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.auth;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.UUID;
 
 import org.springframework.security.oauth2.core.OAuth2Error;
@@ -57,7 +59,7 @@ public class TokenVersionValidator implements OAuth2TokenValidator<Jwt> {
     }
 
     /** The role to authorize with: the one in the database, as read while validating this request's token. */
-    public static String currentRole(Jwt jwt, SessionVersions sessions) {
+    public static @Nullable String currentRole(Jwt jwt, SessionVersions sessions) {
         RequestAttributes request = RequestContextHolder.getRequestAttributes();
         Object state = request == null ? null : request.getAttribute(STATE_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST);
         if (state instanceof SessionVersions.UserState s) {

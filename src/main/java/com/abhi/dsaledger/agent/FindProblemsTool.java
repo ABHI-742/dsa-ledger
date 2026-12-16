@@ -10,7 +10,7 @@ import com.abhi.dsaledger.problem.Problem;
 import com.abhi.dsaledger.problem.ProblemController;
 import com.abhi.dsaledger.problem.ProblemRepository;
 import com.abhi.dsaledger.progress.SolvedProblemRepository;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;

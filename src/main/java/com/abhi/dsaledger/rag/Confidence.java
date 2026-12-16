@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.rag;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.List;
 import java.util.Objects;
 
@@ -22,7 +24,7 @@ import com.abhi.dsaledger.rag.HybridRetriever.Hit;
  * @param score 0 to 1 for {@code reranker}, a cosine similarity for {@code similarity}, null for {@code none}
  * @param level high, medium or low for {@code reranker}; null otherwise
  */
-public record Confidence(Double score, String level, String basis) {
+public record Confidence(@Nullable Double score, @Nullable String level, String basis) {
 
     /** At or above this the best passage very likely answers the question. */
     static final double HIGH = 0.5;

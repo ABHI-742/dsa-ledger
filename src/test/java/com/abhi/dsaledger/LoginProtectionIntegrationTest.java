@@ -9,7 +9,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.util.Map;
 import java.util.UUID;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.ResultActions;
@@ -41,8 +41,8 @@ class LoginProtectionIntegrationTest extends IntegrationTestBase {
         // Locked: the password is not even checked, so a correct guess now is indistinguishable from a wrong one.
         JsonNode locked = body(login(user.toUpperCase(), PW).andExpect(status().isTooManyRequests())
             .andExpect(header().string("Retry-After", "1")));
-        assertThat(locked.get("detail").asText()).isEqualTo("too many failed logins for this account; retry later");
-        assertThat(locked.get("requestId").asText()).isNotBlank();
+        assertThat(locked.get("detail").asString()).isEqualTo("too many failed logins for this account; retry later");
+        assertThat(locked.get("requestId").asString()).isNotBlank();
 
         Thread.sleep(1_100);
         login(user, PW).andExpect(status().isOk());

@@ -15,7 +15,7 @@ import java.util.List;
 import java.util.Map;
 
 import com.abhi.dsaledger.notify.NotificationScheduler;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 
@@ -43,7 +43,7 @@ class ReviewsAndAssignmentsIntegrationTest extends IntegrationTestBase {
         // A first solved attempt is a solve (it scores) and creates a card due tomorrow; it is not a review.
         JsonNode first = attempt(token, "two-sum", "SOLVED", 3);
         assertThat(first.get("attempt").get("review").asBoolean()).isFalse();
-        assertThat(first.get("nextDue").asText()).isEqualTo(today.plusDays(1).toString());
+        assertThat(first.get("nextDue").asString()).isEqualTo(today.plusDays(1).toString());
         assertThat(body(mvc.perform(auth(get("/api/me/solved"), token)))).hasSize(1);
         // Solving through the old endpoint creates a card too (the database trigger).
         mvc.perform(auth(post("/api/me/solved/valid-parentheses"), token)).andExpect(status().isCreated());
@@ -52,7 +52,7 @@ class ReviewsAndAssignmentsIntegrationTest extends IntegrationTestBase {
         // Two days later both are due, oldest first.
         CLOCK.pin(Instant.now().plus(Duration.ofDays(2)));
         JsonNode due = body(mvc.perform(auth(get("/api/me/reviews"), token)));
-        assertThat(due.findValuesAsText("slug")).containsExactlyInAnyOrder("two-sum", "valid-parentheses");
+        assertThat(due.findValuesAsString("slug")).containsExactlyInAnyOrder("two-sum", "valid-parentheses");
 
         JsonNode good = attempt(token, "two-sum", "SOLVED", 3);
         assertThat(good.get("attempt").get("review").asBoolean()).isTrue();
@@ -80,11 +80,11 @@ class ReviewsAndAssignmentsIntegrationTest extends IntegrationTestBase {
         String other = newUser("notes-other");
         mvc.perform(jsonBody(auth(put("/api/me/notes/two-sum"), token), Map.of("note", "hash map of complements")))
             .andExpect(status().isNoContent());
-        assertThat(body(mvc.perform(auth(get("/api/me/notes/two-sum"), token))).get("note").asText())
+        assertThat(body(mvc.perform(auth(get("/api/me/notes/two-sum"), token))).get("note").asString())
             .isEqualTo("hash map of complements");
-        assertThat(body(mvc.perform(auth(get("/api/me/notes/two-sum"), other))).get("note").asText()).isEmpty();
+        assertThat(body(mvc.perform(auth(get("/api/me/notes/two-sum"), other))).get("note").asString()).isEmpty();
         mvc.perform(auth(delete("/api/me/notes/two-sum"), token)).andExpect(status().isNoContent());
-        assertThat(body(mvc.perform(auth(get("/api/me/notes/two-sum"), token))).get("note").asText()).isEmpty();
+        assertThat(body(mvc.perform(auth(get("/api/me/notes/two-sum"), token))).get("note").asString()).isEmpty();
     }
 
     @Test
@@ -94,7 +94,7 @@ class ReviewsAndAssignmentsIntegrationTest extends IntegrationTestBase {
         String stranger = newUser("as-stranger");
         JsonNode cohort = body(mvc.perform(jsonBody(auth(post("/api/cohorts"), owner), Map.of("name", "Sliding window"))));
         long id = cohort.get("id").asLong();
-        mvc.perform(jsonBody(auth(post("/api/cohorts/join"), member), Map.of("code", cohort.get("joinCode").asText())))
+        mvc.perform(jsonBody(auth(post("/api/cohorts/join"), member), Map.of("code", cohort.get("joinCode").asString())))
             .andExpect(status().isOk());
         mvc.perform(auth(post("/api/me/solved/two-sum"), member)).andExpect(status().isCreated());
 
@@ -111,7 +111,7 @@ class ReviewsAndAssignmentsIntegrationTest extends IntegrationTestBase {
             .andExpect(status().isBadRequest());
 
         // The member was told, and their earlier solve already counts.
-        assertThat(body(mvc.perform(auth(get("/api/me/inbox"), member))).findValuesAsText("type"))
+        assertThat(body(mvc.perform(auth(get("/api/me/inbox"), member))).findValuesAsString("type"))
             .contains("ASSIGNMENT_CREATED");
         JsonNode mine = body(mvc.perform(auth(get("/api/cohorts/" + id + "/assignments"), member))).get(0);
         assertThat(mine.get("solved").asInt()).isEqualTo(1);
@@ -128,7 +128,7 @@ class ReviewsAndAssignmentsIntegrationTest extends IntegrationTestBase {
 
         mvc.perform(auth(post("/api/me/solved/valid-parentheses"), member)).andExpect(status().isCreated());
         JsonNode progress = body(mvc.perform(auth(get("/api/cohorts/" + id + "/assignments/" + aid + "/progress"), owner)));
-        assertThat(progress.get(0).get("username").asText()).isEqualTo(usernameOf(member));
+        assertThat(progress.get(0).get("username").asString()).isEqualTo(usernameOf(member));
         assertThat(progress.get(0).get("done").asBoolean()).isTrue();
 
         mvc.perform(auth(delete("/api/cohorts/" + id + "/assignments/" + aid), owner)).andExpect(status().isNoContent());

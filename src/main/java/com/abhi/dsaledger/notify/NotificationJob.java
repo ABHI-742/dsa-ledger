@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.notify;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -9,10 +11,10 @@ import com.abhi.dsaledger.jobs.JobHandler;
 import com.abhi.dsaledger.mail.Mailer;
 import com.abhi.dsaledger.user.AppUser;
 import com.abhi.dsaledger.user.AppUserRepository;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 /**
@@ -29,7 +31,7 @@ public class NotificationJob implements JobHandler {
     record Row(long id, Long userId, String type, String status, String recipient, JsonNode params, Instant createdAt) {
     }
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final AppUserRepository users;
     private final NotificationPreferences preferences;
     private final NotificationTemplates templates;
@@ -37,7 +39,7 @@ public class NotificationJob implements JobHandler {
     private final ObjectMapper json;
     private final MeterRegistry meters;
 
-    public NotificationJob(JdbcTemplate jdbc, AppUserRepository users, NotificationPreferences preferences,
+    public NotificationJob(JdbcClient jdbc, AppUserRepository users, NotificationPreferences preferences,
                            NotificationTemplates templates, Mailer mailer, ObjectMapper json, MeterRegistry meters) {
         this.jdbc = jdbc;
         this.users = users;
@@ -87,14 +89,15 @@ public class NotificationJob implements JobHandler {
         try {
             mailer.send(new Mailer.Email(to, m.subject(), m.body(), m.headers()));
         } catch (RuntimeException e) {
-            jdbc.update("UPDATE notification SET reason = ? WHERE id = ?", truncate(e.getMessage()), id);
+            jdbc.sql("UPDATE notification SET reason = ? WHERE id = ?").param(truncate(e.getMessage()))
+                .param(id).update();
             meters.counter("dsaledger.notifications", "type", row.type(), "outcome", "send_error").increment();
             throw e;
         }
-        jdbc.update("""
+        jdbc.sql("""
             UPDATE notification SET status = 'SENT', recipient = ?, subject = ?, reason = NULL, sent_at = now()
             WHERE id = ?
-            """, to, truncate(m.subject(), 200), id);
+            """).param(to).param(truncate(m.subject(), 200)).param(id).update();
         meters.counter("dsaledger.notifications", "type", row.type(), "outcome", "sent").increment();
         meters.timer("dsaledger.notifications.delay", "type", row.type())
             .record(Duration.between(row.createdAt(), Instant.now()));
@@ -102,26 +105,26 @@ public class NotificationJob implements JobHandler {
     }
 
     @Override
-    public void onDead(JsonNode payload, String error) {
+    public void onDead(JsonNode payload, @Nullable String error) {
         long id = payload.path("notificationId").asLong();
-        List<String> types = jdbc.queryForList("""
+        List<String> types = jdbc.sql("""
             UPDATE notification SET status = 'FAILED', reason = ? WHERE id = ? AND status = 'PENDING' RETURNING type
-            """, String.class, truncate(error), id);
+            """).param(truncate(error)).param(id).query(String.class).list();
         types.forEach(t -> meters.counter("dsaledger.notifications", "type", t, "outcome", "failed").increment());
     }
 
     private Map<String, Object> skip(Row row, String reason) {
-        jdbc.update("UPDATE notification SET status = 'SKIPPED', reason = ? WHERE id = ? AND status = 'PENDING'",
-            reason, row.id());
+        jdbc.sql("UPDATE notification SET status = 'SKIPPED', reason = ? WHERE id = ? AND status = 'PENDING'")
+            .param(reason).param(row.id()).update();
         meters.counter("dsaledger.notifications", "type", row.type(), "outcome", "skipped").increment();
         return Map.of("status", "SKIPPED", "type", row.type(), "reason", reason);
     }
 
-    private Row find(long id) {
-        return jdbc.query("""
+    private @Nullable Row find(long id) {
+        return jdbc.sql("""
             SELECT id, user_id, type, status, recipient, params::text, created_at FROM notification WHERE id = ?
-            """, (rs, i) -> new Row(rs.getLong(1), (Long) rs.getObject(2), rs.getString(3), rs.getString(4),
-            rs.getString(5), read(rs.getString(6)), rs.getTimestamp(7).toInstant()), id)
+            """).param(id).query((rs, i) -> new Row(rs.getLong(1), (Long) rs.getObject(2), rs.getString(3), rs.getString(4),
+            rs.getString(5), read(rs.getString(6)), rs.getTimestamp(7).toInstant())).list()
             .stream().findFirst().orElse(null);
     }
 
@@ -133,11 +136,11 @@ public class NotificationJob implements JobHandler {
         }
     }
 
-    private static String truncate(String s) {
+    private static @Nullable String truncate(@Nullable String s) {
         return truncate(s, 300);
     }
 
-    private static String truncate(String s, int max) {
+    private static @Nullable String truncate(@Nullable String s, int max) {
         return s == null || s.length() <= max ? s : s.substring(0, max);
     }
 }

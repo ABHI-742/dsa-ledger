@@ -18,7 +18,7 @@ import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.transaction.annotation.Transactional;
@@ -52,11 +52,11 @@ public class AssignmentController {
     public record MemberProgress(String username, int solved, int problems, boolean done) {
     }
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final CohortRepository cohorts;
     private final Notifications notifications;
 
-    public AssignmentController(JdbcTemplate jdbc, CohortRepository cohorts, Notifications notifications) {
+    public AssignmentController(JdbcClient jdbc, CohortRepository cohorts, Notifications notifications) {
         this.jdbc = jdbc;
         this.cohorts = cohorts;
         this.notifications = notifications;
@@ -70,18 +70,18 @@ public class AssignmentController {
         long me = CurrentUser.id(jwt);
         Cohort cohort = owned(id, me);
         Set<String> slugs = new LinkedHashSet<>(req.problems());
-        List<Long> problemIds = jdbc.queryForList("SELECT id FROM problem WHERE slug = ANY (?)", Long.class,
-            (Object) slugs.toArray(String[]::new));
+        List<Long> problemIds = jdbc.sql("SELECT id FROM problem WHERE slug = ANY (?)")
+            .param((Object) slugs.toArray(String[]::new)).query(Long.class).list();
         if (problemIds.size() != slugs.size()) {
             throw ApiException.badRequest("unknown problem in the list");
         }
-        Long aid = jdbc.queryForObject("""
+        long aid = jdbc.sql("""
             INSERT INTO cohort_assignment (cohort_id, title, due_at, created_by) VALUES (?, ?, ?, ?) RETURNING id
-            """, Long.class, id, req.title().trim(), Timestamp.from(req.dueAt()), me);
-        problemIds.forEach(p -> jdbc.update(
-            "INSERT INTO cohort_assignment_problem (assignment_id, problem_id) VALUES (?, ?)", aid, p));
-        for (Long member : jdbc.queryForList("SELECT user_id FROM cohort_member WHERE cohort_id = ? AND user_id <> ?",
-                Long.class, id, me)) {
+            """).param(id).param(req.title().trim()).param(Timestamp.from(req.dueAt())).param(me).query(Long.class).single();
+        problemIds.forEach(p -> jdbc.sql("INSERT INTO cohort_assignment_problem (assignment_id, problem_id) VALUES (?, ?)")
+            .param(aid).param(p).update());
+        for (Long member : jdbc.sql("SELECT user_id FROM cohort_member WHERE cohort_id = ? AND user_id <> ?").param(id)
+            .param(me).query(Long.class).list()) {
             notifications.queue(member, NotificationType.ASSIGNMENT_CREATED, Map.of("cohort", cohort.getName(),
                     "title", req.title().trim(), "dueAt", req.dueAt().toString(), "problems", slugs.size()),
                 Notifications.Key.once("assignment-created:" + aid + ":" + member));
@@ -107,7 +107,7 @@ public class AssignmentController {
                                          @PathVariable long aid) {
         owned(id, CurrentUser.id(jwt));
         assignmentOf(id, aid);
-        return jdbc.query("""
+        return jdbc.sql("""
             SELECT u.username, count(s.problem_id), count(*)
             FROM cohort_member m
             JOIN app_user u ON u.id = m.user_id
@@ -115,8 +115,8 @@ public class AssignmentController {
             LEFT JOIN solved_problem s ON s.user_id = m.user_id AND s.problem_id = p.problem_id
             WHERE m.cohort_id = ?
             GROUP BY u.username ORDER BY count(s.problem_id) DESC, u.username
-            """, (rs, i) -> new MemberProgress(rs.getString(1), rs.getInt(2), rs.getInt(3),
-                rs.getInt(2) == rs.getInt(3)), aid, id);
+            """).param(aid).param(id).query((rs, i) -> new MemberProgress(rs.getString(1), rs.getInt(2), rs.getInt(3),
+                rs.getInt(2) == rs.getInt(3))).list();
     }
 
     @DeleteMapping("/api/cohorts/{id}/assignments/{aid}")
@@ -125,11 +125,11 @@ public class AssignmentController {
     public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable long id, @PathVariable long aid) {
         owned(id, CurrentUser.id(jwt));
         assignmentOf(id, aid);
-        jdbc.update("DELETE FROM cohort_assignment WHERE id = ?", aid);
+        jdbc.sql("DELETE FROM cohort_assignment WHERE id = ?").param(aid).update();
     }
 
     private List<Assignment> list(long cohortId, long userId) {
-        return jdbc.query("""
+        return jdbc.sql("""
             SELECT a.id, a.title, a.due_at, count(p.problem_id), count(s.problem_id),
                    array_agg(pr.slug ORDER BY pr.slug)
             FROM cohort_assignment a
@@ -138,9 +138,9 @@ public class AssignmentController {
             LEFT JOIN solved_problem s ON s.user_id = ? AND s.problem_id = p.problem_id
             WHERE a.cohort_id = ?
             GROUP BY a.id ORDER BY a.due_at, a.id
-            """, (rs, i) -> new Assignment(rs.getLong(1), rs.getString(2), rs.getTimestamp(3).toInstant(),
+            """).param(userId).param(cohortId).query((rs, i) -> new Assignment(rs.getLong(1), rs.getString(2), rs.getTimestamp(3).toInstant(),
                 rs.getInt(4), rs.getInt(5), rs.getInt(4) == rs.getInt(5),
-                List.of((String[]) rs.getArray(6).getArray())), userId, cohortId);
+                List.of((String[]) rs.getArray(6).getArray()))).list();
     }
 
     /** The cohort if the caller owns it; 404 otherwise (non-members cannot tell it exists). */
@@ -150,9 +150,9 @@ public class AssignmentController {
     }
 
     private void assignmentOf(long cohortId, long aid) {
-        Integer n = jdbc.queryForObject("SELECT count(*) FROM cohort_assignment WHERE id = ? AND cohort_id = ?",
-            Integer.class, aid, cohortId);
-        if (n == null || n == 0) {
+        int n = jdbc.sql("SELECT count(*) FROM cohort_assignment WHERE id = ? AND cohort_id = ?").param(aid)
+            .param(cohortId).query(Integer.class).single();
+        if (n == 0) {
             throw ApiException.notFound("assignment");
         }
     }

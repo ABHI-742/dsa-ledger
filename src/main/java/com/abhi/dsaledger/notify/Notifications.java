@@ -1,14 +1,16 @@
 package com.abhi.dsaledger.notify;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import com.abhi.dsaledger.jobs.JobQueue;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 
 /**
@@ -27,7 +29,7 @@ public class Notifications {
      * user and day). {@code collapseKey}: at most one pending (repeated reset requests while one is queued send one
      * email). {@code recipient}: send to this address instead of the account's current one.
      */
-    public record Key(String dedupeKey, String collapseKey, String recipient) {
+    public record Key(@Nullable String dedupeKey, @Nullable String collapseKey, @Nullable String recipient) {
 
         public static Key none() {
             return new Key(null, null, null);
@@ -46,7 +48,7 @@ public class Notifications {
         }
     }
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final JobQueue jobs;
     private final NotificationPreferences preferences;
     private final ObjectMapper json;
@@ -55,7 +57,7 @@ public class Notifications {
     /** Sending is retried with backoff; a mail server down for longer leaves the notification FAILED. */
     static final int MAX_ATTEMPTS = 5;
 
-    public Notifications(JdbcTemplate jdbc, JobQueue jobs, NotificationPreferences preferences, ObjectMapper json,
+    public Notifications(JdbcClient jdbc, JobQueue jobs, NotificationPreferences preferences, ObjectMapper json,
                          MeterRegistry meters) {
         this.jdbc = jdbc;
         this.jobs = jobs;
@@ -80,12 +82,13 @@ public class Notifications {
         if (!type.email()) {
             return inApp;
         }
-        List<Long> inserted = jdbc.queryForList("""
+        List<Long> inserted = jdbc.sql("""
             INSERT INTO notification (user_id, type, recipient, params, dedupe_key, collapse_key)
             VALUES (?, ?, ?, ?::jsonb, ?, ?)
             ON CONFLICT DO NOTHING
             RETURNING id
-            """, Long.class, userId, type.name(), key.recipient(), write(params), key.dedupeKey(), key.collapseKey());
+            """).param(userId).param(type.name()).param(key.recipient()).param(write(params)).param(key.dedupeKey()).param(key.collapseKey())
+            .query(Long.class).list();
         if (inserted.isEmpty()) {
             meters.counter("dsaledger.notifications.queued", "type", type.name(), "outcome", "duplicate").increment();
             return Optional.empty();
@@ -100,13 +103,13 @@ public class Notifications {
     /** Writes the in-app copy, already SENT: it needs no delivery. */
     private Optional<Long> inbox(long userId, NotificationType type, Map<String, ?> params, Key key) {
         InboxText.Text text = InboxText.of(type, params);
-        List<Long> ids = jdbc.queryForList("""
+        List<Long> ids = jdbc.sql("""
             INSERT INTO notification (user_id, type, channel, status, subject, body, params, dedupe_key, sent_at)
             VALUES (?, ?, 'IN_APP', 'SENT', ?, ?, ?::jsonb, ?, now())
             ON CONFLICT DO NOTHING
             RETURNING id
-            """, Long.class, userId, type.name(), text.title(), text.body(), write(params),
-            key.dedupeKey() == null ? null : "inapp:" + key.dedupeKey());
+            """).param(userId).param(type.name()).param(text.title()).param(text.body()).param(write(params)).param(key.dedupeKey() == null ? null : "inapp:" + key.dedupeKey())
+            .query(Long.class).list();
         meters.counter("dsaledger.notifications.queued", "type", type.name(), "outcome",
             ids.isEmpty() ? "duplicate" : "in_app").increment();
         return ids.stream().findFirst();
@@ -119,7 +122,7 @@ public class Notifications {
     private String write(Map<String, ?> params) {
         try {
             return json.writeValueAsString(params == null ? Map.of() : params);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalArgumentException("notification params are not serialisable", e);
         }
     }

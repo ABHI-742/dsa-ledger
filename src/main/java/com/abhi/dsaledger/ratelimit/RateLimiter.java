@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.ratelimit;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -73,7 +75,7 @@ public class RateLimiter {
         this.meters = meters;
     }
 
-    public Result check(Limit limit, String client) {
+    public Result check(Limit limit, @Nullable String client) {
         String key = key(limit, client);
         Result result;
         try {
@@ -113,7 +115,7 @@ public class RateLimiter {
         }
     }
 
-    private static String key(Limit limit, String client) {
+    private static String key(Limit limit, @Nullable String client) {
         return "dsaledger:rl:" + limit.name() + ":" + client;
     }
 

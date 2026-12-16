@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.jobs;
 
+import org.jspecify.annotations.Nullable;
+
 import java.lang.management.ManagementFactory;
 import java.time.Duration;
 import java.util.List;
@@ -85,7 +87,7 @@ public class JobWorker implements SmartLifecycle, DisposableBean {
                 log.debug("Could not count jobs: {}", e.getMessage());
             }
         }
-        return liveCounts.get().getOrDefault(status, 0L);
+        return java.util.Objects.requireNonNull(liveCounts.get()).getOrDefault(status, 0L);
     }
 
     /** Called by {@link JobPoller} on a fixed delay: claims as many jobs as there are free slots. */
@@ -236,7 +238,7 @@ public class JobWorker implements SmartLifecycle, DisposableBean {
         }
     }
 
-    private void safeOnDead(JobHandler handler, Job job, String error) {
+    private void safeOnDead(JobHandler handler, Job job, @Nullable String error) {
         try {
             handler.onDead(job.payload(), error);
         } catch (RuntimeException e) {

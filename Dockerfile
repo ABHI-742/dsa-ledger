@@ -17,7 +17,12 @@ COPY scripts/fetch-model.sh /fetch-model.sh
 RUN bash /fetch-model.sh /models
 
 FROM eclipse-temurin:21-jre
-RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid 10001 app
+# Take Ubuntu's security fixes released since the base image was built (glibc and others), and drop pebble, a Go
+# service manager the base image ships that this app never runs (its Go runtime carries its own CVEs).
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* /usr/bin/pebble \
+    && groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid 10001 app
 WORKDIR /app
 COPY --from=model /models /app/models
 # Spring Boot layers, least to most often changed, so a code change pushes only the last one.

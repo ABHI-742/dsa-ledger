@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.rag;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -26,7 +28,7 @@ public class Groundedness {
      * @param claims      how many sentences were checked
      * @param unsupported the claims that were not supported, as written
      */
-    public record Result(Double score, int claims, List<String> unsupported) {
+    public record Result(@Nullable Double score, int claims, List<String> unsupported) {
         public static final Result NONE = new Result(null, 0, List.of());
     }
 

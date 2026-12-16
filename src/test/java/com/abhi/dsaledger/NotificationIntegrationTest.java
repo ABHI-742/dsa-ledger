@@ -23,7 +23,7 @@ import com.abhi.dsaledger.notify.NotificationType;
 import com.abhi.dsaledger.notify.Notifications;
 import com.abhi.dsaledger.notify.SecurityAlerts;
 import com.abhi.dsaledger.sync.LeetCodeSyncService;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
@@ -87,7 +87,7 @@ class NotificationIntegrationTest extends IntegrationTestBase {
     void settingsListEveryKindAndRefuseInvalidChanges() throws Exception {
         Learner l = learner("notify-settings");
         JsonNode s = body(mvc.perform(auth(get("/api/me/notification-settings"), l.token())).andExpect(status().isOk()));
-        assertThat(s.get("timeZone").asText()).isEqualTo("UTC");
+        assertThat(s.get("timeZone").asString()).isEqualTo("UTC");
         assertThat(s.get("emailVerified").asBoolean()).isTrue();
         assertThat(s.get("kinds")).hasSize(NotificationType.values().length);
         JsonNode reset = find(s.get("kinds"), "PASSWORD_RESET");
@@ -112,7 +112,7 @@ class NotificationIntegrationTest extends IntegrationTestBase {
         JsonNode updated = body(mvc.perform(jsonBody(auth(put("/api/me/notification-settings"), l.token()),
                 Map.of("timeZone", "Asia/Kolkata", "enabled", Map.of("WEEKLY_DIGEST", true, "SYNC_FAILED", false))))
             .andExpect(status().isOk()));
-        assertThat(updated.get("timeZone").asText()).isEqualTo("Asia/Kolkata");
+        assertThat(updated.get("timeZone").asString()).isEqualTo("Asia/Kolkata");
         assertThat(find(updated.get("kinds"), "WEEKLY_DIGEST").get("enabled").asBoolean()).isTrue();
         assertThat(find(updated.get("kinds"), "SYNC_FAILED").get("enabled").asBoolean()).isFalse();
 
@@ -261,8 +261,8 @@ class NotificationIntegrationTest extends IntegrationTestBase {
         assertThat(mailTo(unverified.email())).isEmpty();
 
         JsonNode log = body(mvc.perform(auth(get("/api/me/notifications"), l.token())).andExpect(status().isOk()));
-        assertThat(log.get(0).get("type").asText()).isEqualTo("SYNC_FAILED");
-        assertThat(log.get(0).get("status").asText()).isEqualTo("SKIPPED");
+        assertThat(log.get(0).get("type").asString()).isEqualTo("SYNC_FAILED");
+        assertThat(log.get(0).get("status").asString()).isEqualTo("SKIPPED");
     }
 
     @Test
@@ -323,7 +323,7 @@ class NotificationIntegrationTest extends IntegrationTestBase {
 
     private static JsonNode find(JsonNode kinds, String type) {
         for (JsonNode k : kinds) {
-            if (k.get("type").asText().equals(type)) {
+            if (k.get("type").asString().equals(type)) {
                 return k;
             }
         }

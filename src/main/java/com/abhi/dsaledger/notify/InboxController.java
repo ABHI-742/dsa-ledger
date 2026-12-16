@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.notify;
 
+import org.jspecify.annotations.Nullable;
+
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
@@ -10,7 +12,7 @@ import com.abhi.dsaledger.web.ApiException;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.validation.annotation.Validated;
@@ -26,12 +28,13 @@ import org.springframework.web.bind.annotation.RestController;
 @Validated
 public class InboxController {
 
-    public record Item(long id, String type, String title, String body, Instant createdAt, Instant readAt) {
+    public record Item(long id, String type, String title, @Nullable String body, Instant createdAt,
+                       @Nullable Instant readAt) {
     }
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
 
-    public InboxController(JdbcTemplate jdbc) {
+    public InboxController(JdbcClient jdbc) {
         this.jdbc = jdbc;
     }
 
@@ -41,32 +44,31 @@ public class InboxController {
                             @RequestParam(defaultValue = "20") @Min(1) @Max(100) int limit,
                             @RequestParam(required = false) @Min(1) Long before,
                             @RequestParam(defaultValue = "false") boolean unread) {
-        return jdbc.query("""
+        return jdbc.sql("""
             SELECT id, type, subject, body, created_at, read_at FROM notification
             WHERE user_id = ? AND channel = 'IN_APP' AND (?::bigint IS NULL OR id < ?)
               AND (NOT ? OR read_at IS NULL)
             ORDER BY id DESC LIMIT ?
-            """, (rs, i) -> new Item(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4),
-                rs.getTimestamp(5).toInstant(), instant(rs.getTimestamp(6))),
-            CurrentUser.id(jwt), before, before, unread, limit);
+            """).param(CurrentUser.id(jwt)).param(before).param(before).param(unread).param(limit).query((rs, i) -> new Item(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4),
+                rs.getTimestamp(5).toInstant(), instant(rs.getTimestamp(6)))).list();
     }
 
     @GetMapping("/api/me/inbox/unread-count")
     public Map<String, Long> unreadCount(@AuthenticationPrincipal Jwt jwt) {
-        Long n = jdbc.queryForObject("""
+        long n = jdbc.sql("""
             SELECT count(*) FROM notification WHERE user_id = ? AND channel = 'IN_APP' AND read_at IS NULL
-            """, Long.class, CurrentUser.id(jwt));
-        return Map.of("unread", n == null ? 0 : n);
+            """).param(CurrentUser.id(jwt)).query(Long.class).single();
+        return Map.of("unread", n);
     }
 
     /** 404 for an id that is not one of the caller's inbox items, so ids cannot be probed. */
     @PostMapping("/api/me/inbox/{id}/read")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void markRead(@AuthenticationPrincipal Jwt jwt, @PathVariable long id) {
-        int n = jdbc.update("""
+        int n = jdbc.sql("""
             UPDATE notification SET read_at = coalesce(read_at, now())
             WHERE id = ? AND user_id = ? AND channel = 'IN_APP'
-            """, id, CurrentUser.id(jwt));
+            """).param(id).param(CurrentUser.id(jwt)).update();
         if (n == 0) {
             throw ApiException.notFound("inbox item");
         }
@@ -74,14 +76,14 @@ public class InboxController {
 
     @PostMapping("/api/me/inbox/read-all")
     public Map<String, Integer> markAllRead(@AuthenticationPrincipal Jwt jwt) {
-        int n = jdbc.update("""
+        int n = jdbc.sql("""
             UPDATE notification SET read_at = now()
             WHERE user_id = ? AND channel = 'IN_APP' AND read_at IS NULL
-            """, CurrentUser.id(jwt));
+            """).param(CurrentUser.id(jwt)).update();
         return Map.of("marked", n);
     }
 
-    private static Instant instant(Timestamp t) {
+    private static @Nullable Instant instant(@Nullable Timestamp t) {
         return t == null ? null : t.toInstant();
     }
 }

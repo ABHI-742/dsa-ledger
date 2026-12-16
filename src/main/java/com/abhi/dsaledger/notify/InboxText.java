@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.notify;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.Map;
 
 /**
@@ -8,7 +10,7 @@ import java.util.Map;
  */
 final class InboxText {
 
-    record Text(String title, String body) {
+    record Text(String title, @Nullable String body) {
     }
 
     private InboxText() {

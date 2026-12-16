@@ -42,8 +42,8 @@ public class PasswordAuthenticator {
         this.throttle = throttle;
         this.audit = audit;
         this.alerts = alerts;
-        DaoAuthenticationProvider provider = new DaoAuthenticationProvider(passwordEncoder);
-        provider.setUserDetailsService(accounts);
+        DaoAuthenticationProvider provider = new DaoAuthenticationProvider(accounts);
+        provider.setPasswordEncoder(passwordEncoder);
         provider.setUserDetailsPasswordService(accounts);
         this.manager = new ProviderManager(provider);
     }
@@ -61,8 +61,8 @@ public class PasswordAuthenticator {
         }
         AccountUserDetails account;
         try {
-            account = (AccountUserDetails) manager.authenticate(
-                UsernamePasswordAuthenticationToken.unauthenticated(username, password)).getPrincipal();
+            account = (AccountUserDetails) java.util.Objects.requireNonNull(manager.authenticate(
+                UsernamePasswordAuthenticationToken.unauthenticated(username, password)).getPrincipal());
         } catch (BadCredentialsException e) {
             long lock = throttle.recordFailure(username);
             audit.record(SecurityEventType.LOGIN_FAILED, null, username, detail);

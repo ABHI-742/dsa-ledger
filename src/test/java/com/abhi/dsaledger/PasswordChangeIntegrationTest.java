@@ -9,7 +9,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.util.Map;
 import java.util.UUID;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -40,21 +40,21 @@ class PasswordChangeIntegrationTest extends IntegrationTestBase {
             .andExpect(status().isCreated()));
         JsonNode phone = loginBody(user, PW);
 
-        JsonNode fresh = change(laptop.get("token").asText(), PW, NEW_PW, 200);
+        JsonNode fresh = change(laptop.get("token").asString(), PW, NEW_PW, 200);
 
         // Every earlier access token stops working at once, not when it expires...
         for (JsonNode old : new JsonNode[] {laptop, phone}) {
-            mvc.perform(auth(get("/api/me"), old.get("token").asText())).andExpect(status().isUnauthorized())
+            mvc.perform(auth(get("/api/me"), old.get("token").asString())).andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.detail").value("the access token is invalid or expired"));
             // ...and so does every earlier refresh token.
-            mvc.perform(jsonBody(post("/api/auth/refresh"), Map.of("refreshToken", old.get("refreshToken").asText())))
+            mvc.perform(jsonBody(post("/api/auth/refresh"), Map.of("refreshToken", old.get("refreshToken").asString())))
                 .andExpect(status().isUnauthorized());
         }
         // The session returned by the change works, including its refresh token.
-        mvc.perform(auth(get("/api/me"), fresh.get("token").asText())).andExpect(status().isOk());
+        mvc.perform(auth(get("/api/me"), fresh.get("token").asString())).andExpect(status().isOk());
         JsonNode refreshed = body(mvc.perform(jsonBody(post("/api/auth/refresh"),
-            Map.of("refreshToken", fresh.get("refreshToken").asText()))).andExpect(status().isOk()));
-        mvc.perform(auth(get("/api/me"), refreshed.get("token").asText())).andExpect(status().isOk());
+            Map.of("refreshToken", fresh.get("refreshToken").asString()))).andExpect(status().isOk()));
+        mvc.perform(auth(get("/api/me"), refreshed.get("token").asString())).andExpect(status().isOk());
 
         mvc.perform(jsonBody(post("/api/auth/login"), Map.of("username", user, "password", PW)))
             .andExpect(status().isUnauthorized());
@@ -67,9 +67,9 @@ class PasswordChangeIntegrationTest extends IntegrationTestBase {
     void theCurrentPasswordIsRequiredAndTheNewOneMustPassThePolicy() throws Exception {
         String token = newUser("pwc");
         JsonNode wrong = change(token, "not-my-password", NEW_PW, 400);
-        assertThat(wrong.get("title").asText()).isEqualTo("Validation failed");
-        assertThat(wrong.get("errors").get(0).get("field").asText()).isEqualTo("currentPassword");
-        assertThat(wrong.get("errors").get(0).get("message").asText()).isEqualTo("is incorrect");
+        assertThat(wrong.get("title").asString()).isEqualTo("Validation failed");
+        assertThat(wrong.get("errors").get(0).get("field").asString()).isEqualTo("currentPassword");
+        assertThat(wrong.get("errors").get(0).get("message").asString()).isEqualTo("is incorrect");
 
         JsonNode weak = change(token, PW, "Dragon2024!!", 400);
         assertThat(weak.get("errors").toString()).contains("\"field\":\"newPassword\"").contains("is too common");

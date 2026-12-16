@@ -12,7 +12,7 @@ import java.util.List;
 
 import com.abhi.dsaledger.leaderboard.LeaderboardReconciler;
 import com.abhi.dsaledger.leaderboard.LeaderboardService;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -37,7 +37,7 @@ class LeaderboardIntegrationTest extends IntegrationTestBase {
     private LeaderboardService postgresOnly() {
         StringRedisTemplate broken = mock(StringRedisTemplate.class);
         when(broken.opsForZSet()).thenThrow(new RedisConnectionFailureException("down"));
-        return new LeaderboardService(jdbc, broken, new SimpleMeterRegistry());
+        return new LeaderboardService(org.springframework.jdbc.core.simple.JdbcClient.create(jdbc), broken, new SimpleMeterRegistry());
     }
 
     private void solve(String token, String... slugs) throws Exception {
@@ -84,7 +84,7 @@ class LeaderboardIntegrationTest extends IntegrationTestBase {
 
         JsonNode a = body(mvc.perform(auth(get("/api/leaderboard/me"), first)).andExpect(status().isOk()));
         JsonNode b = body(mvc.perform(auth(get("/api/leaderboard/me"), second)));
-        assertThat(a.get("source").asText()).isEqualTo("redis");
+        assertThat(a.get("source").asString()).isEqualTo("redis");
         assertThat(a.get("score").asInt()).isEqualTo(50);
         assertThat(a.get("rank").asInt()).isEqualTo(b.get("rank").asInt()); // tie shares the rank
         assertThat(a.get("rank").asInt()).isEqualTo(1 + jdbc.queryForObject(

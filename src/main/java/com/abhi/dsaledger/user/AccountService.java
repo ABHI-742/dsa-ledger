@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.user;
 
+import org.jspecify.annotations.Nullable;
+
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,8 +40,9 @@ public class AccountService implements UserDetailsService, UserDetailsPasswordSe
 
     @Override
     @Transactional
-    public UserDetails updatePassword(UserDetails user, String newEncodedPassword) {
+    public UserDetails updatePassword(UserDetails user, @Nullable String newEncodedPassword) {
         AccountUserDetails account = (AccountUserDetails) user;
+        java.util.Objects.requireNonNull(newEncodedPassword, "no new password hash");
         // Conditional: if the password was changed since this login read it, keep the new one.
         if (users.replacePasswordHash(account.id(), account.passwordHash(), newEncodedPassword) == 1) {
             meters.counter("dsaledger.auth.password_rehash").increment();

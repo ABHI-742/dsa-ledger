@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.ratelimit;
 
+import org.jspecify.annotations.Nullable;
+
 /**
  * Generic Cell Rate Algorithm: a token bucket stored as one number per key, the "theoretical arrival time"
  * (TAT) of the next request if requests arrived exactly at the sustained rate. A request is allowed when
@@ -20,7 +22,7 @@ final class Gcra {
      * @param intervalMs time per request at the sustained rate (period / requests)
      * @param burst      how many requests may arrive back to back
      */
-    static Decision decide(Long tat, long now, long intervalMs, int burst) {
+    static Decision decide(@Nullable Long tat, long now, long intervalMs, int burst) {
         long base = tat == null ? now : Math.max(tat, now);
         long newTat = base + intervalMs;
         long allowAt = newTat - intervalMs * burst;

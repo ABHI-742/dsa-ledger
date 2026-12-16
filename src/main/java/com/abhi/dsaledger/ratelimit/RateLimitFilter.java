@@ -8,7 +8,7 @@ import java.util.Locale;
 import java.util.Set;
 
 import com.abhi.dsaledger.config.DsaLedgerProperties;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;

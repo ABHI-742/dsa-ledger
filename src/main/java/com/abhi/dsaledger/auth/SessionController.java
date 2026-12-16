@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.auth;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -25,8 +27,8 @@ import org.springframework.web.bind.annotation.RestController;
 public class SessionController {
 
     /** {@code expiresAt}: when the session ends at the latest (its absolute limit), however often it refreshes. */
-    public record SessionView(UUID id, Instant startedAt, Instant lastUsedAt, String ip, String userAgent,
-                              Instant expiresAt, boolean current) {
+    public record SessionView(UUID id, Instant startedAt, @Nullable Instant lastUsedAt, @Nullable String ip,
+                              @Nullable String userAgent, @Nullable Instant expiresAt, boolean current) {
     }
 
     public record Ended(int endedSessions) {
@@ -81,7 +83,7 @@ public class SessionController {
         return new Ended(n);
     }
 
-    private static UUID currentSession(Jwt jwt) {
+    private static @Nullable UUID currentSession(Jwt jwt) {
         String sid = jwt.getClaimAsString(TokenService.SESSION_CLAIM);
         return sid == null ? null : UUID.fromString(sid);
     }

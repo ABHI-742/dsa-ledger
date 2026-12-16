@@ -109,7 +109,7 @@ public final class InsightsCalculator {
         List<String> recent = mine.stream()
             .sorted(Comparator.comparing(Solve::solvedAt).reversed())
             .limit(5)
-            .map(s -> byId.get(s.problemId()).title())
+            .map(s -> java.util.Objects.requireNonNull(byId.get(s.problemId())).title())
             .toList();
 
         return new Report(solvedIds.size(), catalog.size(), score, byDifficulty, topics, weakest,

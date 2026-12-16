@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.rag;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.Map;
 
 import com.abhi.dsaledger.jobs.Job;
@@ -7,7 +9,7 @@ import com.abhi.dsaledger.jobs.JobHandler;
 import com.abhi.dsaledger.notify.NotificationType;
 import com.abhi.dsaledger.notify.Notifications;
 import com.abhi.dsaledger.web.ApiException;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.springframework.stereotype.Component;
 
 /**
@@ -54,7 +56,7 @@ public class LectureIndexJob implements JobHandler {
     }
 
     @Override
-    public void onDead(JsonNode payload, String error) {
+    public void onDead(JsonNode payload, @Nullable String error) {
         long lectureId = payload.path("lectureId").asLong();
         lectures.markFailed(lectureId, error);
         if (payload.hasNonNull("requestedBy")) {

@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.agent;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -17,8 +19,8 @@ import com.abhi.dsaledger.rag.LectureService.Source;
 import com.abhi.dsaledger.rag.LectureService.ToolStep;
 import com.abhi.dsaledger.rag.RagCache;
 import com.abhi.dsaledger.web.ApiException;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.observation.Observation;
@@ -170,7 +172,8 @@ public class LectureAgent {
         if (fallbackReason != null) {
             answer = fallback(question, lectureId, k, ctx, steps, fallbackReason, detail);
         } else {
-            answer = lectures.check(new Answer(text, "agent", lectures.retrievalMode(), llm.name(), ctx.sources(),
+            answer = lectures.check(new Answer(java.util.Objects.requireNonNull(text), "agent",
+                lectures.retrievalMode(), llm.name(), ctx.sources(),
                 List.copyOf(steps), false, null, truncated));
             boolean personal = used.stream().map(tools::get).anyMatch(AgentTool::personal);
             if (!personal && answer.cacheable()) {
@@ -182,7 +185,7 @@ public class LectureAgent {
     }
 
     private Answer fallback(String question, Long lectureId, int k, ToolContext ctx, List<ToolStep> steps,
-                            String reason, String detail) {
+                            String reason, @Nullable String detail) {
         List<Source> sources = ctx.sources();
         if (sources.isEmpty()) {
             try {
@@ -224,7 +227,7 @@ public class LectureAgent {
         } catch (ApiException e) {
             outcome = "invalid";
             content = e.getMessage();
-        } catch (JsonProcessingException | RuntimeException e) {
+        } catch (RuntimeException e) {
             outcome = "error";
             content = "the tool failed; try something else";
             obs.error(e);

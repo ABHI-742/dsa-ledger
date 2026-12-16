@@ -14,7 +14,7 @@ import java.util.regex.Pattern;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 /**
@@ -35,10 +35,10 @@ public class NotificationPreferences {
     private static final Pattern TOKEN = Pattern.compile("v2\\.(\\d{1,19})\\.([A-Z_]{1,40})\\.(\\d{1,12})\\.([A-Za-z0-9_-]{43})");
     private static final Pattern LEGACY = Pattern.compile("(\\d{1,19})\\.([A-Z_]{1,40})\\.([0-9a-f]{32})");
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final Clock clock;
 
-    public NotificationPreferences(JdbcTemplate jdbc, Clock clock) {
+    public NotificationPreferences(JdbcClient jdbc, Clock clock) {
         this.jdbc = jdbc;
         this.clock = clock;
     }
@@ -48,8 +48,8 @@ public class NotificationPreferences {
         if (type.required()) {
             return true;
         }
-        return jdbc.query("SELECT enabled FROM notification_preference WHERE user_id = ? AND type = ?",
-                (rs, i) -> rs.getBoolean(1), userId, type.name())
+        return jdbc.sql("SELECT enabled FROM notification_preference WHERE user_id = ? AND type = ?").param(userId)
+            .param(type.name()).query((rs, i) -> rs.getBoolean(1)).list()
             .stream().findFirst().orElse(type.defaultEnabled());
     }
 
@@ -58,19 +58,19 @@ public class NotificationPreferences {
         for (NotificationType t : NotificationType.values()) {
             result.put(t, t.required() || t.defaultEnabled());
         }
-        jdbc.query("SELECT type, enabled FROM notification_preference WHERE user_id = ?", rs -> {
+        jdbc.sql("SELECT type, enabled FROM notification_preference WHERE user_id = ?").param(userId).query(rs -> {
             boolean on = rs.getBoolean(2);
             NotificationType.parse(rs.getString(1)).filter(t -> !t.required()).ifPresent(t -> result.put(t, on));
-        }, userId);
+        });
         return result;
     }
 
     /** Callers check that no required kind is being turned off. */
     public void set(long userId, NotificationType type, boolean enabled) {
-        jdbc.update("""
+        jdbc.sql("""
             INSERT INTO notification_preference (user_id, type, enabled) VALUES (?, ?, ?)
             ON CONFLICT (user_id, type) DO UPDATE SET enabled = EXCLUDED.enabled
-            """, userId, type.name(), enabled);
+            """).param(userId).param(type.name()).param(enabled).update();
     }
 
     /** The token for an unsubscribe link, or empty for a kind that cannot be turned off. */
@@ -85,8 +85,8 @@ public class NotificationPreferences {
 
     /** Invalidates every unsubscribe link the user has been sent. */
     public void rotateSecret(long userId) {
-        jdbc.update("UPDATE app_user SET unsubscribe_secret = replace(gen_random_uuid()::text, '-', '') WHERE id = ?",
-            userId);
+        jdbc.sql("UPDATE app_user SET unsubscribe_secret = replace(gen_random_uuid()::text, '-', '') WHERE id = ?")
+            .param(userId).update();
     }
 
     /** Turns off the kind a valid link names, and returns it; empty for a malformed, forged or outdated link. */
@@ -156,7 +156,8 @@ public class NotificationPreferences {
     }
 
     private Optional<String> secret(long userId) {
-        return jdbc.query("SELECT unsubscribe_secret FROM app_user WHERE id = ?", (rs, i) -> rs.getString(1), userId)
+        return jdbc.sql("SELECT unsubscribe_secret FROM app_user WHERE id = ?").param(userId)
+            .query((rs, i) -> rs.getString(1)).list()
             .stream().findFirst();
     }
 }

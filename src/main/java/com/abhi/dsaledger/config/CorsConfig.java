@@ -62,7 +62,7 @@ public class CorsConfig {
     }
 
     static final List<String> ALLOWED_HEADERS = List.of("Authorization", "Content-Type", "Idempotency-Key",
-        "X-Request-Id");
+        "X-Request-Id", "API-Version");
     static final List<String> EXPOSED_HEADERS = List.of("Retry-After", "X-Request-Id", "Idempotent-Replayed",
         "Location");
 

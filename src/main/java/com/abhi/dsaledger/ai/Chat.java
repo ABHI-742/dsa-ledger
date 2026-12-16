@@ -1,9 +1,11 @@
 package com.abhi.dsaledger.ai;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.List;
 import java.util.Map;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 
 /**
  * Provider-neutral types for a multi-turn conversation with tool calling. {@link AnthropicClient} and
@@ -23,7 +25,7 @@ public final class Chat {
     }
 
     /** The answer to one {@link ToolCall}; {@code error} tells the model the call failed. */
-    public record ToolResult(String callId, String content, boolean error) {
+    public record ToolResult(String callId, @Nullable String content, boolean error) {
     }
 
     public sealed interface Message permits UserText, AssistantTurn, ToolResults {

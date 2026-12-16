@@ -11,7 +11,7 @@ import com.abhi.dsaledger.notify.Notifications;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 
 /**
@@ -29,13 +29,13 @@ public class LlmUsage {
         }
     }
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final AiBudgetProperties config;
     private final Notifications notifications;
     private final MeterRegistry meters;
     private final Clock clock;
 
-    public LlmUsage(JdbcTemplate jdbc, AiBudgetProperties config, Notifications notifications, MeterRegistry meters,
+    public LlmUsage(JdbcClient jdbc, AiBudgetProperties config, Notifications notifications, MeterRegistry meters,
                     Clock clock) {
         this.jdbc = jdbc;
         this.config = config;
@@ -50,14 +50,13 @@ public class LlmUsage {
     }
 
     public Budget budget(long userId) {
-        Map<String, Object> u = jdbc.queryForMap("SELECT role, llm_daily_token_budget FROM app_user WHERE id = ?",
-            userId);
+        Map<String, Object> u = jdbc.sql("SELECT role, llm_daily_token_budget FROM app_user WHERE id = ?").param(userId)
+            .query().singleRow();
         Number own = (Number) u.get("llm_daily_token_budget");
         long daily = own != null ? own.longValue() : config.dailyTokensFor(String.valueOf(u.get("role")));
-        Long used = jdbc.queryForObject(
-            "SELECT coalesce(sum(input + output), 0) FROM llm_usage WHERE user_id = ? AND day = ?", Long.class,
-            userId, today());
-        return new Budget(daily, used == null ? 0 : used, own != null);
+        long used = jdbc.sql("SELECT coalesce(sum(input + output), 0) FROM llm_usage WHERE user_id = ? AND day = ?")
+            .param(userId).param(today()).query(Long.class).single();
+        return new Budget(daily, used, own != null);
     }
 
     /**
@@ -87,7 +86,7 @@ public class LlmUsage {
                 AiBudgetProperties.Price p = config.prices() == null ? null : config.prices().get(model);
                 long cost = p == null ? 0 : (t.input * p.inputPerMillion() + t.output * p.outputPerMillion()
                     + t.cacheRead * p.cacheReadPerMillion()) / 1_000_000;
-                jdbc.update("""
+                jdbc.sql("""
                     INSERT INTO llm_usage AS u (user_id, day, model, purpose, calls, input, output, cache_read,
                                                 cost_micros)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -95,8 +94,7 @@ public class LlmUsage {
                         calls = u.calls + EXCLUDED.calls, input = u.input + EXCLUDED.input,
                         output = u.output + EXCLUDED.output, cache_read = u.cache_read + EXCLUDED.cache_read,
                         cost_micros = u.cost_micros + EXCLUDED.cost_micros
-                    """, scope.userId(), today(), truncate(model), scope.purpose(), t.calls, t.input, t.output,
-                    t.cacheRead, cost);
+                    """).param(scope.userId()).param(today()).param(truncate(model)).param(scope.purpose()).param(t.calls).param(t.input).param(t.output).param(t.cacheRead).param(cost).update();
                 meters.counter("dsaledger.ai.cost_micros", "model", model).increment(cost);
             });
         } catch (RuntimeException e) {

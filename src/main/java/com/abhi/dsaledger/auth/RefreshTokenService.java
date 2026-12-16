@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.auth;
 
+import org.jspecify.annotations.Nullable;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -25,7 +27,7 @@ import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -48,25 +50,25 @@ import org.springframework.transaction.annotation.Transactional;
 public class RefreshTokenService {
 
     /** {@code expiresAt}: when this refresh token stops working if unused (never after the session's end). */
-    public record Issued(String token, long userId, UUID familyId, Instant expiresAt) {
+    public record Issued(@Nullable String token, long userId, UUID familyId, @Nullable Instant expiresAt) {
     }
 
     /**
      * One active session: when it started, when its token was last refreshed, from where, and when it ends
      * at the latest ({@code expiresAt}, the absolute limit).
      */
-    public record Session(UUID id, Instant startedAt, Instant lastUsedAt, String ip, String userAgent,
-                          Instant expiresAt) {
+    public record Session(UUID id, Instant startedAt, @Nullable Instant lastUsedAt, @Nullable String ip,
+                          @Nullable String userAgent, @Nullable Instant expiresAt) {
     }
 
-    private record Row(long id, long userId, UUID familyId, Instant expiresAt, Instant usedAt, Instant revokedAt,
-                       Instant sessionExpiresAt) {
+    private record Row(long id, long userId, UUID familyId, Instant expiresAt, @Nullable Instant usedAt,
+                       @Nullable Instant revokedAt, Instant sessionExpiresAt) {
     }
 
     private static final Logger log = LoggerFactory.getLogger(RefreshTokenService.class);
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final MeterRegistry meters;
     private final SessionVersions sessions;
     private final SecurityAudit audit;
@@ -74,7 +76,7 @@ public class RefreshTokenService {
     private final Duration ttl;
     private final Duration sessionMaxAge;
 
-    public RefreshTokenService(JdbcTemplate jdbc, MeterRegistry meters, SessionVersions sessions, SecurityAudit audit,
+    public RefreshTokenService(JdbcClient jdbc, MeterRegistry meters, SessionVersions sessions, SecurityAudit audit,
                                SecurityAlerts alerts, DsaLedgerProperties props, SessionProperties sessionProps) {
         this.alerts = alerts;
         this.jdbc = jdbc;
@@ -97,12 +99,12 @@ public class RefreshTokenService {
      */
     @Transactional(noRollbackFor = ApiException.class)
     public Issued rotate(String token, ClientInfo client) {
-        List<Row> rows = jdbc.query("""
+        List<Row> rows = jdbc.sql("""
             SELECT id, user_id, family_id, expires_at, used_at, revoked_at, session_expires_at FROM refresh_token
             WHERE token_hash = ? FOR UPDATE
-            """, (rs, i) -> new Row(rs.getLong(1), rs.getLong(2), rs.getObject(3, UUID.class),
+            """).param(hash(token)).query((rs, i) -> new Row(rs.getLong(1), rs.getLong(2), rs.getObject(3, UUID.class),
             rs.getTimestamp(4).toInstant(), instant(rs.getTimestamp(5)), instant(rs.getTimestamp(6)),
-            rs.getTimestamp(7).toInstant()), hash(token));
+            rs.getTimestamp(7).toInstant())).list();
         if (rows.isEmpty()) {
             throw invalid();
         }
@@ -125,22 +127,23 @@ public class RefreshTokenService {
             alerts.sessionReused(row.userId(), row.familyId(), n);
             throw invalid();
         }
-        jdbc.update("UPDATE refresh_token SET used_at = now() WHERE id = ?", row.id());
+        jdbc.sql("UPDATE refresh_token SET used_at = now() WHERE id = ?").param(row.id()).update();
         return insert(row.userId(), row.familyId(), client, row.sessionExpiresAt());
     }
 
     /** Logout: ends the session the token belongs to. Returns its user and family; empty for unknown tokens. */
     @Transactional
     public Optional<Issued> revoke(String token) {
-        List<Issued> found = jdbc.query("SELECT user_id, family_id FROM refresh_token WHERE token_hash = ?",
-            (rs, i) -> new Issued(null, rs.getLong(1), rs.getObject(2, UUID.class), null), hash(token));
+        List<Issued> found = jdbc.sql("SELECT user_id, family_id FROM refresh_token WHERE token_hash = ?")
+            .param(hash(token))
+            .query((rs, i) -> new Issued(null, rs.getLong(1), rs.getObject(2, UUID.class), null)).list();
         found.forEach(f -> revokeFamily(f.familyId()));
         return found.stream().findFirst();
     }
 
     /** Active sessions of a user, most recently used first. */
     public List<Session> sessions(long userId) {
-        return jdbc.query("""
+        return jdbc.sql("""
             SELECT family_id, min(created_at), max(created_at),
                    (array_agg(ip ORDER BY id DESC))[1], (array_agg(user_agent ORDER BY id DESC))[1],
                    min(session_expires_at)
@@ -148,15 +151,15 @@ public class RefreshTokenService {
             GROUP BY family_id
             HAVING bool_and(revoked_at IS NULL) AND max(expires_at) > now() AND min(session_expires_at) > now()
             ORDER BY max(created_at) DESC
-            """, (rs, i) -> new Session(rs.getObject(1, UUID.class), rs.getTimestamp(2).toInstant(),
-            rs.getTimestamp(3).toInstant(), rs.getString(4), rs.getString(5), rs.getTimestamp(6).toInstant()), userId);
+            """).param(userId).query((rs, i) -> new Session(rs.getObject(1, UUID.class), rs.getTimestamp(2).toInstant(),
+            rs.getTimestamp(3).toInstant(), rs.getString(4), rs.getString(5), rs.getTimestamp(6).toInstant())).list();
     }
 
     /** Ends one session of this user. False if there is no such session for them. */
     @Transactional
     public boolean revokeSession(long userId, UUID family) {
-        int n = jdbc.update("UPDATE refresh_token SET revoked_at = now() WHERE user_id = ? AND family_id = ? "
-            + "AND revoked_at IS NULL", userId, family);
+        int n = jdbc.sql("UPDATE refresh_token SET revoked_at = now() WHERE user_id = ? AND family_id = ? "
+            + "AND revoked_at IS NULL").param(userId).param(family).update();
         if (n > 0) {
             sessions.markSessionEnded(family);
         }
@@ -165,12 +168,12 @@ public class RefreshTokenService {
 
     /** Ends every session of the user except {@code keep} (may be null). Returns how many sessions ended. */
     @Transactional
-    public int revokeAllExcept(long userId, UUID keep) {
-        List<UUID> families = jdbc.queryForList("""
+    public int revokeAllExcept(long userId, @Nullable UUID keep) {
+        List<UUID> families = jdbc.sql("""
             UPDATE refresh_token SET revoked_at = now()
             WHERE user_id = ? AND revoked_at IS NULL AND (?::uuid IS NULL OR family_id <> ?::uuid)
             RETURNING family_id
-            """, UUID.class, userId, keep, keep);
+            """).param(userId).param(keep).param(keep).query(UUID.class).list();
         List<UUID> distinct = families.stream().distinct().toList();
         distinct.forEach(sessions::markSessionEnded);
         return distinct.size();
@@ -185,13 +188,13 @@ public class RefreshTokenService {
     @Scheduled(cron = "0 41 3 * * *")
     @SchedulerLock(name = "refresh-token-purge")
     public void purgeExpired() {
-        int n = jdbc.update("DELETE FROM refresh_token WHERE expires_at < now() - interval '1 day'");
+        int n = jdbc.sql("DELETE FROM refresh_token WHERE expires_at < now() - interval '1 day'").update();
         log.info("Purged {} expired refresh tokens", n);
     }
 
     private int revokeFamily(UUID family) {
-        int n = jdbc.update("UPDATE refresh_token SET revoked_at = now() WHERE family_id = ? AND revoked_at IS NULL",
-            family);
+        int n = jdbc.sql("UPDATE refresh_token SET revoked_at = now() WHERE family_id = ? AND revoked_at IS NULL")
+            .param(family).update();
         sessions.markSessionEnded(family);
         return n;
     }
@@ -202,11 +205,10 @@ public class RefreshTokenService {
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
         Instant idle = Instant.now().plus(ttl);
         Instant expires = idle.isBefore(sessionExpiresAt) ? idle : sessionExpiresAt;
-        jdbc.update("""
+        jdbc.sql("""
             INSERT INTO refresh_token (user_id, family_id, token_hash, expires_at, session_expires_at, ip, user_agent)
             VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, userId, family, hash(token), Timestamp.from(expires), Timestamp.from(sessionExpiresAt), client.ip(),
-            client.userAgent());
+            """).param(userId).param(family).param(hash(token)).param(Timestamp.from(expires)).param(Timestamp.from(sessionExpiresAt)).param(client.ip()).param(client.userAgent()).update();
         return new Issued(token, userId, family, expires);
     }
 
@@ -223,7 +225,7 @@ public class RefreshTokenService {
         }
     }
 
-    private static Instant instant(Timestamp t) {
+    private static @Nullable Instant instant(@Nullable Timestamp t) {
         return t == null ? null : t.toInstant();
     }
 }

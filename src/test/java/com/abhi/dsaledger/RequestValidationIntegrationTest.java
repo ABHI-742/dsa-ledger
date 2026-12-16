@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.QueryTimeoutException;
@@ -30,7 +30,7 @@ class RequestValidationIntegrationTest extends IntegrationTestBase {
     /** Every bad parameter gets the same 400 as a bad body: title "Validation failed" and an errors list. */
     private void assertFieldError(ResultActions result, String field) throws Exception {
         JsonNode bad = body(result.andExpect(status().isBadRequest()));
-        assertThat(bad.get("title").asText()).isEqualTo("Validation failed");
+        assertThat(bad.get("title").asString()).isEqualTo("Validation failed");
         assertThat(bad.get("errors").toString()).contains("\"field\":\"" + field + "\"");
     }
 

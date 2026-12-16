@@ -95,6 +95,6 @@ class BadTokenLimitIntegrationTest extends IntegrationTestBase {
         var body = body(mvc.perform(jsonBody(post("/api/auth/register"),
                 Map.of("username", name, "password", "quiet-river-stone-42")))
             .andExpect(status().isCreated()));
-        return new Tokens(body.get("token").asText(), body.get("refreshToken").asText());
+        return new Tokens(body.get("token").asString(), body.get("refreshToken").asString());
     }
 }

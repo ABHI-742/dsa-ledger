@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.rag;
 
+import org.jspecify.annotations.Nullable;
+
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -48,8 +50,8 @@ public class LectureController {
         @Min(1) @Max(10) Integer topK) {
     }
 
-    public record LectureView(long id, String title, String videoUrl, List<String> topics, String status,
-                              String embeddingModel, int chunks, String error, Instant createdAt) {
+    public record LectureView(long id, String title, @Nullable String videoUrl, List<String> topics, String status,
+                              String embeddingModel, int chunks, @Nullable String error, Instant createdAt) {
     }
 
     private final LectureService service;

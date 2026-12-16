@@ -15,7 +15,7 @@ import com.abhi.dsaledger.auth.PasswordPolicy;
 import com.abhi.dsaledger.config.AdminBootstrap;
 import com.abhi.dsaledger.config.DsaLedgerProperties;
 import com.abhi.dsaledger.user.AppUserRepository;
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -61,7 +61,7 @@ class AdminProtectionIntegrationTest extends IntegrationTestBase {
 
         JsonNode first = body(mvc.perform(jsonBody(post("/api/auth/login"), Map.of("username", name, "password", initial)))
             .andExpect(status().isOk()).andExpect(jsonPath("$.passwordChangeRequired").value(true)));
-        String limited = first.get("token").asText();
+        String limited = first.get("token").asString();
         // Admin rights and everything else are on hold...
         mvc.perform(auth(get("/api/admin/jobs/stats"), limited)).andExpect(status().isForbidden())
             .andExpect(jsonPath("$.detail").value("change your password first (POST /api/me/password); this token "
@@ -73,7 +73,7 @@ class AdminProtectionIntegrationTest extends IntegrationTestBase {
         JsonNode changed = body(mvc.perform(auth(jsonBody(post("/api/me/password"),
             Map.of("currentPassword", initial, "newPassword", "violet-canyon-ember-12")), limited))
             .andExpect(status().isOk()).andExpect(jsonPath("$.passwordChangeRequired").value(false)));
-        mvc.perform(auth(get("/api/admin/jobs/stats"), changed.get("token").asText())).andExpect(status().isOk());
+        mvc.perform(auth(get("/api/admin/jobs/stats"), changed.get("token").asString())).andExpect(status().isOk());
         mvc.perform(auth(get("/api/me"), limited)).andExpect(status().isUnauthorized());
     }
 

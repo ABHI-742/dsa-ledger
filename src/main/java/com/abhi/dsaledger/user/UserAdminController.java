@@ -10,7 +10,7 @@ import com.abhi.dsaledger.auth.CurrentUser;
 import com.abhi.dsaledger.web.ApiException;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.transaction.annotation.Transactional;
@@ -27,10 +27,10 @@ public class UserAdminController {
 
     private final AppUserRepository users;
     private final CredentialService credentials;
-    private final JdbcTemplate jdbc;
+    private final JdbcClient jdbc;
     private final SecurityAudit audit;
 
-    public UserAdminController(AppUserRepository users, CredentialService credentials, JdbcTemplate jdbc,
+    public UserAdminController(AppUserRepository users, CredentialService credentials, JdbcClient jdbc,
                                SecurityAudit audit) {
         this.users = users;
         this.credentials = credentials;
@@ -53,9 +53,9 @@ public class UserAdminController {
         if (previous != req.role()) {
             if (previous == AppUser.Role.ADMIN) {
                 // Lock the admin rows so two concurrent demotions cannot both pass the check.
-                Integer admins = jdbc.queryForObject(
-                    "SELECT count(*) FROM (SELECT id FROM app_user WHERE role = 'ADMIN' FOR UPDATE) a", Integer.class);
-                if (admins != null && admins <= 1) {
+                int admins = jdbc.sql("SELECT count(*) FROM (SELECT id FROM app_user WHERE role = 'ADMIN' FOR UPDATE) a")
+                    .query(Integer.class).single();
+                if (admins <= 1) {
                     throw ApiException.conflict("cannot remove the last admin");
                 }
             }

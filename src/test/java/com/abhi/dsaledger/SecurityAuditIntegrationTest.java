@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 
 /** Security events are recorded with who, where and what, are visible to the user and to admins, and cannot be edited. */
@@ -27,14 +27,14 @@ class SecurityAuditIntegrationTest extends IntegrationTestBase {
         mvc.perform(jsonBody(post("/api/auth/login"), Map.of("username", user, "password", "wrong-password-1")))
             .andExpect(status().isUnauthorized());
         String token = body(mvc.perform(jsonBody(post("/api/auth/login").header("X-Request-Id", "audit-req-1"),
-            Map.of("username", user, "password", PW))).andExpect(status().isOk())).get("token").asText();
+            Map.of("username", user, "password", PW))).andExpect(status().isOk())).get("token").asString();
 
         JsonNode events = body(mvc.perform(auth(get("/api/me/security-events"), token)).andExpect(status().isOk()));
         List<String> types = new ArrayList<>();
-        events.forEach(e -> types.add(e.get("type").asText()));
+        events.forEach(e -> types.add(e.get("type").asString()));
         assertThat(types).startsWith("LOGIN_SUCCEEDED").contains("REGISTERED");
-        assertThat(events.get(0).get("requestId").asText()).isEqualTo("audit-req-1");
-        assertThat(events.get(0).get("ip").asText()).isNotBlank();
+        assertThat(events.get(0).get("requestId").asString()).isEqualTo("audit-req-1");
+        assertThat(events.get(0).get("ip").asString()).isNotBlank();
         // The failure carries no user id (it is recorded by name, matched or not), so users see their own
         // successes and changes, and admins see failures by username.
         JsonNode failures = body(mvc.perform(auth(get("/api/admin/security-events").param("type", "LOGIN_FAILED")
@@ -47,7 +47,7 @@ class SecurityAuditIntegrationTest extends IntegrationTestBase {
     void refreshTokenReuseIsRecorded() throws Exception {
         String user = "audit-" + UUID.randomUUID().toString().substring(0, 8);
         JsonNode s = body(mvc.perform(jsonBody(post("/api/auth/register"), Map.of("username", user, "password", PW))));
-        String r1 = s.get("refreshToken").asText();
+        String r1 = s.get("refreshToken").asString();
         mvc.perform(jsonBody(post("/api/auth/refresh"), Map.of("refreshToken", r1))).andExpect(status().isOk());
         mvc.perform(jsonBody(post("/api/auth/refresh"), Map.of("refreshToken", r1))).andExpect(status().isUnauthorized());
         Long id = jdbcForJobs.queryForObject("SELECT id FROM app_user WHERE username = ?", Long.class, user);

@@ -1,5 +1,7 @@
 package com.abhi.dsaledger.problem;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.Set;
@@ -46,7 +48,7 @@ public class Problem {
     @Column(nullable = false)
     private Difficulty difficulty;
 
-    private String url;
+    private @Nullable String url;
 
     @ElementCollection(fetch = FetchType.EAGER)
     @CollectionTable(name = "problem_topic", joinColumns = @JoinColumn(name = "problem_id"))
@@ -59,12 +61,15 @@ public class Problem {
     protected Problem() {
     }
 
-    public Problem(String slug, String title, Difficulty difficulty, String url, Set<String> topics) {
+    public Problem(String slug, String title, Difficulty difficulty, @Nullable String url, Set<String> topics) {
         this.slug = slug;
-        update(title, difficulty, url, topics);
+        this.title = title;
+        this.difficulty = difficulty;
+        this.url = url;
+        this.topics.addAll(topics);
     }
 
-    public void update(String title, Difficulty difficulty, String url, Set<String> topics) {
+    public void update(String title, Difficulty difficulty, @Nullable String url, Set<String> topics) {
         this.title = title;
         this.difficulty = difficulty;
         this.url = url;
@@ -76,6 +81,6 @@ public class Problem {
     public String getSlug() { return slug; }
     public String getTitle() { return title; }
     public Difficulty getDifficulty() { return difficulty; }
-    public String getUrl() { return url; }
+    public @Nullable String getUrl() { return url; }
     public Set<String> getTopics() { return topics; }
 }

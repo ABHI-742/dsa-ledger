@@ -2,10 +2,13 @@ package com.abhi.dsaledger;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.resilience.annotation.EnableResilientMethods;
 import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 
 @SpringBootApplication
 @ConfigurationPropertiesScan
+// Spring 7's @ConcurrencyLimit and @Retryable on bean methods (the LLM client's concurrency cap).
+@EnableResilientMethods
 public class DsaLedgerApplication {
 
     public static void main(String[] args) {
