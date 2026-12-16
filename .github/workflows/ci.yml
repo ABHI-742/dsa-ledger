@@ -93,7 +93,8 @@ jobs:
       # Fails on fixable critical and high vulnerabilities in the image (OS packages and Java libraries).
       - uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+          # The tag the build pushed (or loaded): metadata-action lowercases the name, which Docker requires.
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: '1'
